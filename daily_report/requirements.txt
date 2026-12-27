@@ -1,0 +1,5 @@
+requests>=2.31
+python-dotenv>=1.0
+yfinance>=0.2.40
+xlrd>=2.0.1
+openpyxl>=3.1

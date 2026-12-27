@@ -1,0 +1,279 @@
+name: daily-report
+
+on:
+  schedule:
+    # UTC Mon-Fri 23:20 = Beijing Tue-Sat 07:20 (cross-day UTC/Beijing).
+    # Includes Beijing Saturday morning covering Friday US close.
+    # The job waits in the same runner for 07:30 snapshot, 07:40 freeze,
+    # 08:00 Beijing delivery. Late starts record actual times.
+    - cron: "20 23 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅本地预览、不发信（默认 true；取消勾选才显式发送）"
+        required: true
+        default: true
+        type: boolean
+      archive_check:
+        description: "仅执行私有 S3 归档探针（不发信、不跑正式日报；默认 false）"
+        required: true
+        default: false
+        type: boolean
+      mail_check:
+        description: "仅校验邮箱配置与 SMTP 登录（不发信、不跑正式日报；默认 false）"
+        required: true
+        default: false
+        type: boolean
+
+# Only contents: write is needed to update the minimal state branch via
+# GitHub API with built-in GITHUB_TOKEN. No issues/PR/artifacts permissions.
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-report
+  cancel-in-progress: false
+
+jobs:
+  archive-check:
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'workflow_dispatch' && inputs.archive_check == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install archive check dependencies
+        run: |
+          python -m pip install -r daily_report/requirements.txt
+          python -m pip install -r daily_report/requirements-archive.txt
+
+      - name: Run private S3 archive check
+        env:
+          DAILY_REPORT_SKIP_DOTENV: "1"
+          DAILY_REPORT_DISABLE_SEND: "1"
+          DAILY_REPORT_ARCHIVE_S3_ENABLED: "1"
+          DAILY_REPORT_ARCHIVE_BACKEND: s3
+          DAILY_REPORT_ARCHIVE_S3_BUCKET: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_BUCKET }}
+          DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_SECRET_ACCESS_KEY }}
+          DAILY_REPORT_ARCHIVE_S3_REGION: ${{ vars.DAILY_REPORT_ARCHIVE_S3_REGION || 'auto' }}
+          DAILY_REPORT_ARCHIVE_S3_PREFIX: ${{ vars.DAILY_REPORT_ARCHIVE_S3_PREFIX || 'raw-snapshots' }}
+          DAILY_REPORT_ARCHIVE_S3_PATH_STYLE: ${{ vars.DAILY_REPORT_ARCHIVE_S3_PATH_STYLE || '1' }}
+          DAILY_REPORT_ARCHIVE_RESTORE_DAYS: ${{ vars.DAILY_REPORT_ARCHIVE_RESTORE_DAYS || '15' }}
+        run: |
+          set -euo pipefail
+          missing=""
+          if [ -z "${DAILY_REPORT_ARCHIVE_S3_BUCKET:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_BUCKET"; fi
+          if [ -z "${DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL"; fi
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_ACCESS_KEY_ID"; fi
+          if [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_SECRET_ACCESS_KEY"; fi
+          if [ -n "$missing" ]; then
+            printf '::error::私有 S3 归档探针缺少配置:%s（仅列名称，不输出值）\n' "$missing"
+            exit 1
+          fi
+          python -m daily_report.archive_check
+
+  mail-check:
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'workflow_dispatch' && inputs.mail_check == true && inputs.archive_check != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Check mail configuration and SMTP login
+        env:
+          DAILY_REPORT_SKIP_DOTENV: "1"
+          DAILY_REPORT_DISABLE_SEND: "1"
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import smtplib
+          import ssl
+          import sys
+
+          try:
+              import daily_report.config
+
+              required = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "MAIL_FROM", "MAIL_TO")
+              if not all(os.environ.get(k, "").strip() for k in required):
+                  raise ValueError("missing")
+              settings = daily_report.config.load_settings(skip_dotenv=True)
+              if len(settings.mail_to) != 1 or settings.smtp_security not in ("ssl", "starttls"):
+                  raise ValueError("invalid")
+              context = ssl.create_default_context()
+              args = (settings.smtp_host, settings.smtp_port)
+              if settings.smtp_security == "ssl":
+                  client = smtplib.SMTP_SSL(*args, context=context, timeout=settings.smtp_timeout)
+              else:
+                  client = smtplib.SMTP(*args, timeout=settings.smtp_timeout)
+              with client:
+                  if settings.smtp_security == "starttls":
+                      client.starttls(context=context)
+                  client.login(settings.smtp_user, settings.smtp_pass)
+              print("mail-check ok")
+          except Exception as exc:
+              print(type(exc).__name__, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+  daily-report:
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !(github.event_name == 'workflow_dispatch' && inputs.archive_check == true) && !(github.event_name == 'workflow_dispatch' && inputs.mail_check == true) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install daily_report dependencies
+        run: python -m pip install -r daily_report/requirements.txt
+
+      - name: Run daily report preview
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true && inputs.mail_check != true }}
+        env:
+          DAILY_REPORT_SKIP_DOTENV: "1"
+          DAILY_REPORT_DISABLE_SEND: "1"
+          DAILY_REPORT_DATA_DIR: ${{ runner.temp }}/daily_report_data
+        run: |
+          set -euo pipefail
+          python -m daily_report --mode preview --json >"$RUNNER_TEMP/preview.json" 2>"$RUNNER_TEMP/preview.stderr"
+          preview="${DAILY_REPORT_DATA_DIR}/preview.html"
+          if [ ! -s "$preview" ] || ! grep -q '</html>' "$preview"; then
+            printf '::error::日报预览 preview.html 缺失、为空或缺少完整文档闭合标记。\n'
+            exit 1
+          fi
+          printf '日报预览生成成功（未发送邮件）。\n'
+
+      - name: Check private archive configuration
+        id: archive_config
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && vars.DAILY_REPORT_ARCHIVE_S3_ENABLED == '1' }}
+        env:
+          S3_BUCKET: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_BUCKET }}
+          S3_ENDPOINT_URL: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL }}
+          S3_ACCESS_KEY_ID: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          missing=""
+          if [ -z "${S3_BUCKET:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_BUCKET"; fi
+          if [ -z "${S3_ENDPOINT_URL:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL"; fi
+          if [ -z "${S3_ACCESS_KEY_ID:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_ACCESS_KEY_ID"; fi
+          if [ -z "${S3_SECRET_ACCESS_KEY:-}" ]; then missing="${missing} DAILY_REPORT_ARCHIVE_S3_SECRET_ACCESS_KEY"; fi
+          if [ -n "$missing" ]; then
+            printf '::warning::DAILY_REPORT_ARCHIVE_S3_ENABLED=1 但缺少私有归档配置:%s（仅列名称，不输出值）；本次不启用 S3 归档，日报与邮件保持独立运行。\n' "$missing"
+            printf 'ready=false\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install private archive dependencies
+        id: archive_deps
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && vars.DAILY_REPORT_ARCHIVE_S3_ENABLED == '1' && steps.archive_config.outputs.ready == 'true' }}
+        continue-on-error: true
+        run: python -m pip install -r daily_report/requirements-archive.txt
+
+      - name: Warn private archive dependencies unavailable
+        if: ${{ steps.archive_deps.outcome == 'failure' }}
+        run: |
+          printf '::warning::私有归档依赖安装失败；本次跳过 S3 归档，仅运行无归档正式日报，邮件保持独立。\n'
+
+      - name: Run daily report
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && !(github.event_name == 'workflow_dispatch' && inputs.mail_check == true) && !(vars.DAILY_REPORT_ARCHIVE_S3_ENABLED == '1' && steps.archive_config.outputs.ready == 'true' && steps.archive_deps.outcome == 'success') }}
+        env:
+          DAILY_REPORT_SKIP_DOTENV: "1"
+          DAILY_REPORT_DATA_DIR: ${{ runner.temp }}/daily_report_data
+          DAILY_REPORT_PERSISTENCE: github_branch
+          DAILY_REPORT_STATE_BRANCH: daily-report-state
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          set -euo pipefail
+          test -n "$GITHUB_TOKEN" && test -n "$GITHUB_REPOSITORY" || exit 1
+          DAILY_REPORT_ENABLE_SEND=1 python -m daily_report --mode morning --send --json >"$RUNNER_TEMP/delivery.json" 2>"$RUNNER_TEMP/delivery.stderr"
+
+      - name: Run daily report with private S3 archive
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && !(github.event_name == 'workflow_dispatch' && inputs.mail_check == true) && vars.DAILY_REPORT_ARCHIVE_S3_ENABLED == '1' && steps.archive_config.outputs.ready == 'true' && steps.archive_deps.outcome == 'success' }}
+        env:
+          DAILY_REPORT_SKIP_DOTENV: "1"
+          DAILY_REPORT_DATA_DIR: ${{ runner.temp }}/daily_report_data
+          DAILY_REPORT_PERSISTENCE: github_branch
+          DAILY_REPORT_STATE_BRANCH: daily-report-state
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DAILY_REPORT_ARCHIVE_S3_ENABLED: ${{ vars.DAILY_REPORT_ARCHIVE_S3_ENABLED }}
+          DAILY_REPORT_ARCHIVE_BACKEND: s3
+          DAILY_REPORT_ARCHIVE_S3_BUCKET: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_BUCKET }}
+          DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DAILY_REPORT_ARCHIVE_S3_SECRET_ACCESS_KEY }}
+          DAILY_REPORT_ARCHIVE_S3_REGION: ${{ vars.DAILY_REPORT_ARCHIVE_S3_REGION || 'auto' }}
+          DAILY_REPORT_ARCHIVE_S3_PREFIX: ${{ vars.DAILY_REPORT_ARCHIVE_S3_PREFIX || 'raw-snapshots' }}
+          DAILY_REPORT_ARCHIVE_S3_PATH_STYLE: ${{ vars.DAILY_REPORT_ARCHIVE_S3_PATH_STYLE || '1' }}
+          DAILY_REPORT_ARCHIVE_RESTORE_DAYS: ${{ vars.DAILY_REPORT_ARCHIVE_RESTORE_DAYS || '15' }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          set -euo pipefail
+          test -n "$GITHUB_TOKEN" && test -n "$GITHUB_REPOSITORY" || exit 1
+          DAILY_REPORT_ENABLE_SEND=1 python -m daily_report --mode morning --send --json >"$RUNNER_TEMP/delivery.json" 2>"$RUNNER_TEMP/delivery.stderr"
+
+      - name: Check daily report delivery
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.dry_run == false) }}
+        run: |
+          set -euo pipefail
+          # Only fixed labels leave the runner, even if the CLI returned an error.
+          result=$(jq -er '
+            if .status == "state_sync_failed" or .status == "delivery_unknown" then "unknown"
+            elif .paused or .status == "paused" then "paused"
+            elif .waiting or .status == "waiting" then "waiting"
+            elif .status == "send_failed" or .status == "alert_failed" or .send_denied then "failed"
+            elif .sent == true then "sent"
+            elif .deduped == true then "deduped"
+            else "failed" end
+          ' "$RUNNER_TEMP/delivery.json" 2>/dev/null) || result=failed
+          case "$result" in
+            sent)     echo '日报已交给邮件服务器。' ;;
+            deduped)  echo '当日已发送，已跳过重复投递。' ;;
+            paused)   echo '::error::数据质量暂停，未发送日报。'; exit 1 ;;
+            waiting)  echo '::error::未到投递窗口，未发送日报。'; exit 1 ;;
+            unknown)  echo '::error::邮件可能已投递，请先核对收件箱和投递状态，勿盲目重发。'; exit 1 ;;
+            *)        echo '::error::未确认投递成功，请检查前序步骤和投递状态。'; exit 1 ;;
+          esac
