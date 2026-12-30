@@ -24,7 +24,7 @@ from daily_report.calendar import (
 from daily_report.config import Settings
 from daily_report.fetchers.cftc import CftcFetcher, summarize_cftc_market
 from daily_report.fetchers.fixtures import load_fixture_bundle
-from daily_report.fetchers.fred import FredFetcher
+from daily_report.fetchers.fred import FRED_API_TREASURY_SERIES, FredFetcher
 from daily_report.fetchers.futures_live import CmeFuturesFetcher
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.news import MacroFetcher, NewsFetcher
@@ -434,7 +434,7 @@ def _fetch_one(
                 result.meta = {**result.meta, **meta_extra}
                 break
         elif source == "fred":
-            if inst.symbol == "ACMTP10":
+            if inst.symbol == "ACMTP10" or inst.symbol in FRED_API_TREASURY_SERIES:
                 raw_res = FredFetcher(http).fetch_history(inst.symbol, as_of=as_of)
             else:
                 raw_res = FredFetcher(http).fetch_history(inst.symbol)

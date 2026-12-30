@@ -1,22 +1,30 @@
-"""FRED free CSV fetcher (no API key required for fredgraph.csv).
+"""FRED fetcher with optional keyed official observations API.
 
-US Treasury yield series get a keyless official U.S. Treasury daily yield-curve
-CSV fallback, preserving the percent-unit convention used by FRED (e.g. DGS10
-4.86 means 4.86%, not 0.0486).
+For US Treasury yield series, a configured FRED_API_KEY tries the official
+FRED observations API first, then falls back to the keyless fredgraph.csv and
+the official U.S. Treasury daily yield-curve CSV. Percent units are preserved
+(e.g. DGS10 4.86 means 4.86%, not 0.0486).
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import json
 import math
-from datetime import UTC, date, datetime
+import os
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult
 
 _FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+_FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
+_FRED_API_LOOKBACK_DAYS = 800
+FRED_API_TREASURY_SERIES = frozenset(
+    {"DGS3MO", "DGS2", "DGS5", "DGS10", "DGS30"}
+)
 _TREASURY_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/"
     "interest-rates/daily-treasury-rates.csv/{year}/all"
@@ -70,6 +78,38 @@ def parse_fred_csv(text: str) -> list[tuple[date, float]]:
             out[date.fromisoformat(d[:10])] = value
         except ValueError:
             continue
+    return sorted(out.items())
+
+
+def parse_fred_api_json(
+    text: str, *, as_of: date | None = None
+) -> list[tuple[date, float]]:
+    try:
+        payload = json.loads(text or "")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    rows = payload.get("observations")
+    if not isinstance(rows, list):
+        return []
+    out: dict[date, float] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_date = row.get("date")
+        if not isinstance(raw_date, str):
+            continue
+        try:
+            d = date.fromisoformat(raw_date.strip()[:10])
+        except ValueError:
+            continue
+        if as_of is not None and d > as_of:
+            continue
+        value = _finite_float(row.get("value"))
+        if value is None:
+            continue
+        out[d] = value
     return sorted(out.items())
 
 
@@ -286,21 +326,9 @@ class FredFetcher:
             errors.append(f"acm:{type(exc).__name__}")
             return None
 
-    def fetch_history(
-        self, series_id: str, *, as_of: date | None = None
-    ) -> FetchResult:
-        errors: list[str] = []
-        if series_id == "ACMTP10":
-            acm = self._fetch_acm_term_premium(series_id, errors, as_of=as_of)
-            if acm is not None:
-                return acm
-            return FetchResult(
-                bars=[],
-                source="nyfed_acm",
-                status="not_available",
-                error=";".join(errors),
-                meta={"series": series_id, "url": _ACM_URL},
-            )
+    def _fetch_free_fred_csv(
+        self, series_id: str, errors: list[str]
+    ) -> FetchResult | None:
         try:
             resp = self.http.get(_FRED_URL, params={"id": series_id})
             if resp.status != 200:
@@ -317,7 +345,116 @@ class FredFetcher:
                 errors.append("fred:empty")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"fred:{type(exc).__name__}")
+        return None
 
+    def _fetch_fred_api(
+        self, series_id: str, errors: list[str], *, as_of: date | None = None
+    ) -> FetchResult | None:
+        api_key = os.environ.get("FRED_API_KEY", "").strip()
+        if not api_key:
+            return None
+        end = as_of or datetime.now(UTC).date()
+        start = end - timedelta(days=_FRED_API_LOOKBACK_DAYS)
+        params = {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "observation_start": start.isoformat(),
+            "observation_end": end.isoformat(),
+            "sort_order": "asc",
+        }
+        try:
+            resp = self.http.get(_FRED_API_URL, params=params)
+            if resp.status != 200:
+                errors.append(f"fred_api:HTTP{resp.status}")
+                return None
+            bars = parse_fred_api_json(resp.text, as_of=end)
+            if not bars:
+                errors.append("fred_api:empty")
+                return None
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"fred_api:{type(exc).__name__}")
+            return None
+        return FetchResult(
+            bars=bars,
+            source="fred_api",
+            status="ok",
+            meta={
+                "series": series_id,
+                "provider": "fred_api",
+                "unit": "percent",
+                "scale": 1,
+                "as_of": end.isoformat(),
+            },
+        )
+
+    def _refresh_lagging_api_result(
+        self, api: FetchResult, series_id: str, as_of: date
+    ) -> FetchResult:
+        latest = api.bars[-1][0]
+        backup_bars: list[tuple[date, float]] = []
+        backup_source = ""
+        backup_provider = ""
+        treasury = self._fetch_treasury_history(series_id, [])
+        if treasury is not None:
+            backup_bars = [
+                (d, v) for d, v in treasury.bars if latest < d <= as_of
+            ]
+            if backup_bars:
+                backup_source = treasury.source
+                backup_provider = str(
+                    (treasury.meta or {}).get("provider") or treasury.source
+                )
+        if not backup_bars:
+            free = self._fetch_free_fred_csv(series_id, [])
+            if free is not None:
+                backup_bars = [
+                    (d, v) for d, v in free.bars if latest < d <= as_of
+                ]
+                if backup_bars:
+                    backup_source = free.source
+                    backup_provider = str(
+                        (free.meta or {}).get("provider") or free.source
+                    )
+        if not backup_bars:
+            return api
+        merged = {d: v for d, v in api.bars}
+        merged.update(backup_bars)
+        meta = dict(api.meta or {})
+        meta["provider"] = backup_provider
+        meta["lag_filled_from"] = backup_source
+        meta["history_source"] = api.source
+        return FetchResult(
+            bars=sorted(merged.items()),
+            source=backup_source,
+            status="ok",
+            meta=meta,
+        )
+
+    def fetch_history(
+        self, series_id: str, *, as_of: date | None = None
+    ) -> FetchResult:
+        errors: list[str] = []
+        if series_id == "ACMTP10":
+            acm = self._fetch_acm_term_premium(series_id, errors, as_of=as_of)
+            if acm is not None:
+                return acm
+            return FetchResult(
+                bars=[],
+                source="nyfed_acm",
+                status="not_available",
+                error=";".join(errors),
+                meta={"series": series_id, "url": _ACM_URL},
+            )
+        if series_id in FRED_API_TREASURY_SERIES:
+            api = self._fetch_fred_api(series_id, errors, as_of=as_of)
+            if api is not None:
+                if as_of is not None and api.bars and api.bars[-1][0] < as_of:
+                    api = self._refresh_lagging_api_result(api, series_id, as_of)
+                return api
+        free = self._fetch_free_fred_csv(series_id, errors)
+        if free is not None:
+            return free
         if series_id in TREASURY_SERIES_COLUMNS:
             fallback = self._fetch_treasury_history(series_id, errors)
             if fallback is not None:

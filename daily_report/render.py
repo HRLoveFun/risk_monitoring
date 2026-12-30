@@ -12,7 +12,7 @@ from typing import Any
 
 from daily_report.calendar import to_beijing
 from daily_report.instruments import INSTRUMENTS, FUTURES_FAMILIES
-from daily_report.models import AssetClass, ReportStatus
+from daily_report.models import AssetClass, PriceType, ReportStatus
 
 # Keep these exact color declarations for regression checks and visual consistency.
 CSS = """
@@ -729,7 +729,21 @@ def _instrument_table(
     bp_periods: bool = False,
     show_hl: bool = True,
     sticky_first: bool = False,
+    show_new_high_low: bool = True,
+    weeks_days_ago: bool = False,
 ) -> str:
+    def _days_ago_text(days: Any) -> str:
+        if days is None:
+            return "—"
+        try:
+            days_int = int(days)
+        except (TypeError, ValueError):
+            return "—"
+        if weeks_days_ago:
+            weeks, rem_days = divmod(days_int, 7)
+            return f"{weeks}W{rem_days}D前"
+        return f"{days_int}天前"
+
     rows = []
     for iid in inst_ids:
         inst = (data.get("instruments") or {}).get(iid)
@@ -763,11 +777,9 @@ def _instrument_table(
                     except (TypeError, ValueError):
                         pos_txt = "—"
                 high_date = hl.get("high_date") or "—"
-                high_days = hl.get("high_days_ago")
-                high_days_txt = "—" if high_days is None else f"{high_days}天前"
+                high_days_txt = _days_ago_text(hl.get("high_days_ago"))
                 low_date = hl.get("low_date") or "—"
-                low_days = hl.get("low_days_ago")
-                low_days_txt = "—" if low_days is None else f"{low_days}天前"
+                low_days_txt = _days_ago_text(hl.get("low_days_ago"))
                 cells.append(
                     f"<td class='num'>{esc(fmt_value(hl.get('high'), precision))}"
                     f"<div class='note'>{esc(high_date)} · {esc(high_days_txt)}</div></td>"
@@ -788,15 +800,26 @@ def _instrument_table(
                 cells.append(
                     f"<td class='num'>{change_span(rl, 'bp' if unit == 'bp' else 'pct')}<div class='note'>距低</div></td>"
                 )
-                flags = []
-                if hl.get("new_high"):
-                    flags.append("新高")
-                if hl.get("new_low"):
-                    flags.append("新低")
-                cells.append(f"<td>{esc('、'.join(flags) or '—')}</td>")
+                if show_new_high_low:
+                    flags = []
+                    if hl.get("new_high"):
+                        flags.append("新高")
+                    if hl.get("new_low"):
+                        flags.append("新低")
+                    cells.append(f"<td>{esc('、'.join(flags) or '—')}</td>")
             else:
+                colspan = 6 if show_new_high_low else 5
+                missing_text = "缺（历史不足或无可用近一年高低点）"
+                if weeks_days_ago:
+                    obs = (data.get("observations") or {}).get(iid)
+                    obs_status = _attr(obs, "status")
+                    obs_status_val = getattr(obs_status, "value", obs_status)
+                    if obs_status_val == "not_available":
+                        missing_text = "缺（行情源未返回有效数据）"
+                    elif hl.get("status") == "insufficient_history":
+                        missing_text = "缺（近一年交易日数据不完整）"
                 cells.append(
-                    "<td colspan='6' class='missing'>缺（历史不足或无可用近一年高低点）</td>"
+                    f"<td colspan='{colspan}' class='missing'>{missing_text}</td>"
                 )
         rows.append("<tr>" + "".join(cells) + "</tr>")
     head = (
@@ -808,8 +831,10 @@ def _instrument_table(
     if show_hl:
         head += (
             "<th class='num'>近一年高</th><th class='num'>近一年低</th><th class='num'>区间位置</th>"
-            "<th class='num'>距高回撤</th><th class='num'>距低上涨</th><th>新高/低</th>"
+            "<th class='num'>距高回撤</th><th class='num'>距低上涨</th>"
         )
+        if show_new_high_low:
+            head += "<th>新高/低</th>"
     head += "</tr>"
     wrapper_cls = "table-scroll equity-main-table" if sticky_first else "table-scroll"
     return (
@@ -859,55 +884,6 @@ def _compact_table(
 # ---------------------------------------------------------------------------
 # Inline SVG charts (independent, offline, data-driven only)
 # ---------------------------------------------------------------------------
-def svg_ranking(rows: list[dict[str, Any]], *, width: int = 920) -> str:
-    clean = []
-    for row in rows or []:
-        try:
-            value = float(row.get("value"))
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(value):
-            clean.append({**row, "value": value})
-    if not clean:
-        return "<div class='note'>暂无可用涨跌排序数据。</div>"
-    clean = clean[:24]
-    meta = []
-    for r in clean:
-        iid = str(r.get("id") or "")
-        name, symbol, color = _svg_resolve(None, iid, name=r.get("name"), symbol=r.get("symbol"))
-        meta.append((name, symbol, color))
-    label_w = _svg_label_w([(m[0], m[1]) for m in meta])
-    value_w = 78
-    svg_w = max(int(width), label_w + 6 + 220 + value_w + 6)
-    row_h = 34
-    top = 8
-    height = top + len(clean) * row_h + 10
-    plot_left = label_w + 6
-    plot_right = svg_w - value_w - 6
-    plot_w = max(1.0, plot_right - plot_left)
-    zero_x = (plot_left + plot_right) / 2
-    max_abs = max(abs(r["value"]) for r in clean) or 1.0
-    scale = (plot_w / 2) / max_abs
-    parts = [_svg_open(svg_w, height, "股指1D涨跌排序")]
-    parts.append(
-        f'<line x1="{zero_x:.1f}" y1="4" x2="{zero_x:.1f}" y2="{height - 6}" stroke="{_SVG_ZERO}" stroke-width="1"/>'
-    )
-    for i, (r, (name, symbol, color)) in enumerate(zip(clean, meta)):
-        y = top + i * row_h
-        val = r["value"]
-        sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
-        bar_w = abs(val) * scale
-        x = zero_x if val >= 0 else zero_x - bar_w
-        parts.append(_svg_label_text(label_w - 6, y + 13, y + 26, name, symbol, color))
-        parts.append(
-            f'<rect x="{x:.1f}" y="{y + 9:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
-        )
-        parts.append(
-            f'<text x="{svg_w - 8:.1f}" y="{y + 21:.1f}" text-anchor="end" font-size="11" fill="{sign_color}">{esc(_svg_spct(val))}</text>'
-        )
-    return _svg_finish(parts)
-
-
 _SVG_DARK = "#243746"
 _SVG_MUTED = "#5d6f7f"
 _SVG_ZERO = "#b8c7d6"
@@ -1033,58 +1009,118 @@ def _svg_label_text(
     return "".join(out)
 
 
-def svg_positions(rows: list[dict[str, Any]], *, width: int = 920) -> str:
+def svg_equity_comparison(
+    ranking: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
+    *,
+    width: int = 1120,
+) -> str:
     clean = []
-    for row in rows or []:
-        try:
-            pos = float(row.get("position"))
-        except (TypeError, ValueError):
+    for row in ranking or []:
+        if not isinstance(row, dict):
             continue
-        if math.isfinite(pos):
-            clean.append({**row, "position": pos})
+        iid = str(row.get("id") or "")
+        inst = INSTRUMENTS.get(iid)
+        if inst is not None and (
+            _attr(inst, "asset_class", None) != AssetClass.EQUITY
+            or _attr(inst, "price_type", None) != PriceType.INDEX_CLOSE
+        ):
+            continue
+        value = _svg_float(row.get("value"))
+        if value is None:
+            continue
+        clean.append((row, iid, value))
     if not clean:
-        return "<div class='note'>暂无可用近一年区间位置数据。</div>"
-    clean = clean[:24]
+        return "<div class='note'>暂无可用股指涨跌排序数据。</div>"
+    pos_by_id: dict[str, tuple[float | None, bool]] = {}
+    for row in positions or []:
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("id") or "")
+        if not pid:
+            continue
+        pos_by_id[pid] = (_svg_float(row.get("position")), bool(row.get("complete")))
     meta = []
-    for r in clean:
-        iid = str(r.get("id") or "")
+    for r, iid, _val in clean:
         name, symbol, color = _svg_resolve(None, iid, name=r.get("name"), symbol=r.get("symbol"))
         meta.append((name, symbol, color))
     label_w = _svg_label_w([(m[0], m[1]) for m in meta])
-    svg_w = max(int(width), label_w + 10 + 260 + 30)
-    row_h = 36
-    top = 8
-    bottom = 26
-    height = top + len(clean) * row_h + bottom
-    plot_left = label_w + 8
-    plot_right = svg_w - 30
-    plot_w = max(1.0, plot_right - plot_left)
-    parts = [_svg_open(svg_w, height, "近一年区间位置")]
+    lval_w = 78
+    rval_w = 64
+    gap = 22
+    pad = 8
+    plot_left = label_w + 6
+    min_left_plot, min_right_plot = 160, 200
+    svg_w = max(int(width), plot_left + min_left_plot + lval_w + gap + min_right_plot + rval_w + pad)
+    remaining = svg_w - (plot_left + lval_w + gap + rval_w + pad)
+    left_plot_w = max(min_left_plot, int(remaining * 0.44))
+    right_plot_w = max(min_right_plot, remaining - left_plot_w)
+    left_x0 = plot_left
+    left_x1 = left_x0 + left_plot_w
+    left_val_right = left_x1 + lval_w
+    right_x0 = left_val_right + gap
+    right_x1 = right_x0 + right_plot_w
+    right_val_right = right_x1 + rval_w
+    row_h = 38
+    top = 26
+    rows_bottom = top + len(clean) * row_h
+    height = rows_bottom + 24
+    zero_x = (left_x0 + left_x1) / 2
+    max_abs = max(abs(val) for _r, _iid, val in clean) or 1.0
+    scale = (left_plot_w / 2) / max_abs
+    parts = [_svg_open(svg_w, height, "股指日涨跌与一年区间对照")]
+    parts.append(
+        f'<text x="{(left_x0 + left_x1) / 2:.1f}" y="16" text-anchor="middle" font-size="13" '
+        f'font-weight="600" fill="{_SVG_DARK}">{esc("股指1D涨跌排序")}</text>'
+    )
+    parts.append(
+        f'<text x="{(right_x0 + right_x1) / 2:.1f}" y="16" text-anchor="middle" font-size="13" '
+        f'font-weight="600" fill="{_SVG_DARK}">{esc("近一年区间位置")}</text>'
+    )
+    parts.append(
+        f'<line x1="{zero_x:.1f}" y1="{top - 4}" x2="{zero_x:.1f}" y2="{rows_bottom}" stroke="{_SVG_ZERO}" stroke-width="1"/>'
+    )
     for x_frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        x = plot_left + x_frac * plot_w
+        x = right_x0 + x_frac * right_plot_w
         parts.append(
-            f'<line x1="{x:.1f}" y1="4" x2="{x:.1f}" y2="{height - bottom + 2}" stroke="{_SVG_GRID}" stroke-width="1"/>'
+            f'<line x1="{x:.1f}" y1="{top - 2}" x2="{x:.1f}" y2="{rows_bottom}" stroke="{_SVG_GRID}" stroke-width="1"/>'
         )
         parts.append(
-            f'<text x="{x:.1f}" y="{height - 8}" text-anchor="middle" font-size="10" fill="{_SVG_MUTED}">{esc(_svg_pct(x_frac * 100))}</text>'
+            f'<text x="{x:.1f}" y="{rows_bottom + 16:.1f}" text-anchor="middle" font-size="10" '
+            f'fill="{_SVG_MUTED}">{esc(_svg_pct(x_frac * 100))}</text>'
         )
-    for i, (r, (name, symbol, color)) in enumerate(zip(clean, meta)):
+    for i, ((r, iid, val), (name, symbol, color)) in enumerate(zip(clean, meta)):
         y = top + i * row_h
         cy = y + row_h / 2
-        pos = max(0.0, min(1.0, r["position"]))
-        x = plot_left + pos * plot_w
-        point_color = "#12395c" if r.get("complete") else "#8b8b8b"
-        parts.append(_svg_label_text(label_w - 6, y + 14, y + 27, name, symbol, color))
+        sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
+        bar_w = abs(val) * scale
+        bx = zero_x if val >= 0 else zero_x - bar_w
+        parts.append(_svg_label_text(label_w - 6, y + 15, y + 28, name, symbol, color))
         parts.append(
-            f'<line x1="{plot_left:.1f}" y1="{cy:.1f}" x2="{plot_right:.1f}" y2="{cy:.1f}" stroke="{_SVG_GRID}" stroke-width="4"/>'
+            f'<rect x="{bx:.1f}" y="{cy - 7:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
         )
-        parts.append(f'<circle cx="{x:.1f}" cy="{cy:.1f}" r="5" fill="{point_color}"/>')
-        if x + 48 <= plot_right:
-            tx, anchor = x + 8, "start"
-        else:
-            tx, anchor = x - 8, "end"
         parts.append(
-            f'<text x="{tx:.1f}" y="{cy + 3.5:.1f}" text-anchor="{anchor}" font-size="10" fill="{point_color}">{esc(_svg_pct(pos * 100))}</text>'
+            f'<text x="{left_val_right - 4:.1f}" y="{cy + 4:.1f}" text-anchor="end" font-size="11" '
+            f'fill="{sign_color}">{esc(_svg_spct(val))}</text>'
+        )
+        pos, complete = pos_by_id.get(iid, (None, False))
+        parts.append(
+            f'<line x1="{right_x0:.1f}" y1="{cy:.1f}" x2="{right_x1:.1f}" y2="{cy:.1f}" '
+            f'stroke="{_SVG_GRID}" stroke-width="4"/>'
+        )
+        if pos is None:
+            parts.append(
+                f'<text x="{right_val_right - 4:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" font-size="10" '
+                f'fill="{_SVG_MUTED}">—</text>'
+            )
+            continue
+        clamped = max(0.0, min(1.0, pos))
+        x = right_x0 + clamped * right_plot_w
+        point_color = "#12395c" if complete else "#8b8b8b"
+        parts.append(f'<circle cx="{x:.1f}" cy="{cy:.1f}" r="5" fill="{point_color}"/>')
+        parts.append(
+            f'<text x="{right_val_right - 4:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" font-size="10" '
+            f'fill="{point_color}">{esc(_svg_pct(clamped * 100))}</text>'
         )
     return _svg_finish(parts)
 
@@ -1158,7 +1194,7 @@ def svg_yield_curves(data: dict[str, Any]) -> str:
 def svg_trends(trends: dict[str, Any], *, width: int = 920) -> str:
     if not trends:
         return "<div class='note'>暂无历史走势数据。</div>"
-    panels = list(trends.items())[:5]
+    panels = list(trends.items())
     panel_w, panel_h = 290, 150
     cols = 3
     rows = (len(panels) + cols - 1) // cols
@@ -1556,7 +1592,7 @@ def _chapter_overview(data: dict[str, Any]) -> str:
 
 def _chapter_equities(data: dict[str, Any]) -> str:
     groups = ["equity_cn", "equity_hk", "equity_us", "equity_jp", "equity_kr", "equity_sg", "equity_my", "equity_vn", "equity_au", "equity_nz", "equity_eu", "equity_uk"]
-    ids = [i.id for i in data["instrument_list"] if i.group in groups]
+    ids = [i.id for i in data["instrument_list"] if i.group in groups and i.id != "us_spx_ew"]
     extremes = data.get("extremes") or []
     ext_html = "<p class='note'>未触发极端行情复核阈值。</p>"
     if extremes:
@@ -1575,11 +1611,10 @@ def _chapter_equities(data: dict[str, Any]) -> str:
     return f"""
 <section id="equities">
 <h2>2. 全球权益市场</h2>
-{_instrument_table(data, ids, show_hl=True, sticky_first=True)}
+{_instrument_table(data, ids, show_hl=True, sticky_first=True, show_new_high_low=False, weeks_days_ago=True)}
 <h3>极端行情复核</h3>
 {ext_html}
-<div class='chart'><div class='chart-title'>股指1D涨跌排序</div>{svg_ranking(charts.get('ranking') or [])}</div>
-<div class='chart'><div class='chart-title'>近一年区间位置</div>{svg_positions(charts.get('positions') or [])}</div>
+<div class='chart'>{svg_equity_comparison(charts.get('ranking') or [], charts.get('positions') or [])}</div>
 <div class='chart'><div class='chart-title'>历史走势（近120个交易日）</div>{svg_trends(charts.get('trends') or {})}</div>
 </section>"""
 

@@ -1444,7 +1444,7 @@ def _charts_data(
 ) -> dict[str, Any]:
     ranking = []
     for inst in INSTRUMENT_LIST:
-        if inst.asset_class == AssetClass.EQUITY:
+        if inst.asset_class == AssetClass.EQUITY and inst.price_type == PriceType.INDEX_CLOSE:
             p = metrics.get(inst.id, {}).get("periods", {}).get("periods", {}).get("1D", {})
             if p.get("available") and p.get("change_pct") is not None:
                 ranking.append({"id": inst.id, "name": inst.name_zh, "value": p["change_pct"]})
@@ -1465,6 +1465,13 @@ def _charts_data(
                     }
                 )
     trend_ids = ["us_spx", "cn_csi300", "us_y_10y", "gold_spot", "btc"]
+    for inst in INSTRUMENT_LIST:
+        if (
+            inst.asset_class == AssetClass.EQUITY
+            and inst.price_type == PriceType.INDEX_CLOSE
+            and inst.id not in trend_ids
+        ):
+            trend_ids.append(inst.id)
     trends = {}
     gaps_summary: dict[str, list[dict[str, Any]]] = {}
     for tid in trend_ids:

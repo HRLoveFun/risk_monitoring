@@ -10,6 +10,24 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _has_api_key(url: str) -> bool:
+    query = urllib.parse.urlsplit(url).query
+    return any(
+        str(key).casefold() == "api_key"
+        for key, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)
+    )
+
+
+def _public_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 @dataclass
 class HttpResponse:
     status: int
@@ -46,35 +64,54 @@ class HttpClient:
         if params:
             sep = "&" if "?" in url else "?"
             url = url + sep + urllib.parse.urlencode(params, doseq=True)
+        sensitive = _has_api_key(url)
         req_headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
         if headers:
             req_headers.update(headers)
         last_err: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
-                return self._get_once(url, req_headers)
+                return self._get_once(url, req_headers, sensitive=sensitive)
             except Exception as exc:  # noqa: BLE001 - network boundary
                 last_err = exc
                 if attempt < self.retries:
                     self.sleep(1.0 * (attempt + 1))
+        if sensitive:
+            raise RuntimeError(
+                f"HTTP 请求失败: {type(last_err).__name__}"
+            ) from None
         raise RuntimeError(f"HTTP 请求失败 {url}: {type(last_err).__name__}") from last_err
 
-    def _get_once(self, url: str, headers: dict[str, str]) -> HttpResponse:
+    def _get_once(
+        self, url: str, headers: dict[str, str], *, sensitive: bool = False
+    ) -> HttpResponse:
         try:
             import requests  # type: ignore
         except ImportError:
             requests = None
         if requests is not None:
-            resp = requests.get(url, headers=headers, timeout=self.timeout)
+            kwargs: dict[str, Any] = {}
+            if sensitive:
+                kwargs["allow_redirects"] = False
+            resp = requests.get(url, headers=headers, timeout=self.timeout, **kwargs)
             text = resp.text[: self.max_bytes]
-            return HttpResponse(status=resp.status_code, text=text, url=url)
+            return HttpResponse(
+                status=resp.status_code,
+                text=text,
+                url=_public_url(url) if sensitive else url,
+            )
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - fixed public URLs
+        if sensitive:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            resp_cm = opener.open(req, timeout=self.timeout)
+        else:
+            resp_cm = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310 - fixed public URLs
+        with resp_cm as resp:
             raw = resp.read(self.max_bytes)
             return HttpResponse(
                 status=int(getattr(resp, "status", 200)),
                 text=raw.decode("utf-8", errors="replace"),
-                url=url,
+                url=_public_url(url) if sensitive else url,
             )
 
     def get_bytes(
@@ -88,27 +125,37 @@ class HttpClient:
         if params:
             sep = "&" if "?" in url else "?"
             url = url + sep + urllib.parse.urlencode(params, doseq=True)
+        sensitive = _has_api_key(url)
         req_headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
         if headers:
             req_headers.update(headers)
         last_err: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
-                return self._get_bytes_once(url, req_headers)
+                return self._get_bytes_once(url, req_headers, sensitive=sensitive)
             except Exception as exc:  # noqa: BLE001 - network boundary
                 last_err = exc
                 if attempt < self.retries:
                     self.sleep(1.0 * (attempt + 1))
+        if sensitive:
+            raise RuntimeError(
+                f"HTTP 请求失败: {type(last_err).__name__}"
+            ) from None
         raise RuntimeError(f"HTTP 请求失败 {url}: {type(last_err).__name__}") from last_err
 
-    def _get_bytes_once(self, url: str, headers: dict[str, str]) -> bytes:
+    def _get_bytes_once(
+        self, url: str, headers: dict[str, str], *, sensitive: bool = False
+    ) -> bytes:
         limit = self.max_bytes
         try:
             import requests  # type: ignore
         except ImportError:
             requests = None
         if requests is not None:
-            resp = requests.get(url, headers=headers, timeout=self.timeout, stream=True)
+            kwargs: dict[str, Any] = {"stream": True}
+            if sensitive:
+                kwargs["allow_redirects"] = False
+            resp = requests.get(url, headers=headers, timeout=self.timeout, **kwargs)
             try:
                 if resp.status_code != 200:
                     raise RuntimeError(f"HTTP {resp.status_code}")
@@ -127,7 +174,12 @@ class HttpClient:
                 if callable(close):
                     close()
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - fixed public URLs
+        if sensitive:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            resp_cm = opener.open(req, timeout=self.timeout)
+        else:
+            resp_cm = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310 - fixed public URLs
+        with resp_cm as resp:
             status = int(getattr(resp, "status", 200))
             if status != 200:
                 raise RuntimeError(f"HTTP {status}")
