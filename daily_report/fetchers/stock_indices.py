@@ -735,7 +735,7 @@ _TENCENT_MISSING_INDEX_SPECS: dict[str, dict[str, Any]] = {
         "code": ".INX",
         "names": ("标普500",),
         "qt_market": "200",
-        "symbol": "^GSPC",
+        "symbol": "^SPX",
     },
     "us_dji": {
         "tencent_key": "us.DJI",

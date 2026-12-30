@@ -13,8 +13,9 @@ from daily_report.fetchers.yahoo import FetchResult
 # substitutes are deliberately absent and therefore reported as missing:
 #   ^STOXX (STOXX Europe 600) != ^sx5e (Euro Stoxx 50)
 #   ^AXJO (ASX 200) != ^aord (All Ordinaries)
-#   DX-Y.NYB (US Dollar Index) != dx.f (dollar futures)
+#   DX-Y.NYB / ^NYICDX (US Dollar Index) != dx.f (dollar futures)
 STOOQ_SYMBOLS: dict[str, str] = {
+    "^SPX": "^spx",
     "^GSPC": "^spx",
     "^NDX": "^ndx",
     "^DJI": "^dji",

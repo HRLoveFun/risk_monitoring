@@ -28,6 +28,7 @@ MARKET_TIMEZONES: dict[str, str] = {
     "NZ": "Pacific/Auckland",
     "UK": "Europe/London",
     "EU": "Europe/Brussels",
+    "SXXP": "Europe/Brussels",
     "GLOBAL": "UTC",
 }
 
@@ -44,6 +45,7 @@ MARKET_CLOSE_LOCAL: dict[str, time] = {
     "NZ": time(17, 0),
     "UK": time(16, 30),
     "EU": time(17, 30),
+    "SXXP": time(17, 30),
 }
 
 # TSE extended its cash session close from 15:00 to 15:30 on 2024-11-05.
@@ -280,6 +282,11 @@ def _eu_holidays(year: int) -> set[date]:
     }
 
 
+def _sxxp_holidays(year: int) -> set[date]:
+    """STOXX Europe 600 publishes on 1 May; other EU closures stay observed."""
+    return _eu_holidays(year) - {date(year, 5, 1)}
+
+
 def is_holiday(market: str, day: date) -> bool:
     m = market.upper()
     if day.weekday() >= 5:
@@ -290,6 +297,8 @@ def is_holiday(market: str, day: date) -> bool:
         return day in _uk_holidays(day.year)
     if m in ("EU", "GLOBAL"):
         return day in _eu_holidays(day.year) if m == "EU" else False
+    if m == "SXXP":
+        return day in _sxxp_holidays(day.year)
     table = _HOLIDAYS.get(m)
     if table is not None:
         return day in table

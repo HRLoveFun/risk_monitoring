@@ -235,6 +235,9 @@ def _build_payload(
     frozen_at: datetime | None = None,
     cutoff_utc: datetime | None = None,
 ) -> dict[str, Any]:
+    # Chart-only GC=F is never a formal quote, spot proxy or stored contract.
+    if bundle.histories.get("gold_futures"):
+        histories = {**histories, "gold_futures": bundle.histories["gold_futures"]}
     observations: dict[str, Any] = {}
     for k, v in bundle.observations.items():
         d = v.to_dict()

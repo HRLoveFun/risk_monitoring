@@ -1464,7 +1464,7 @@ def _charts_data(
                         "basis": hl.get("high_low_basis") or hl.get("basis"),
                     }
                 )
-    trend_ids = ["us_spx", "cn_csi300", "us_y_10y", "gold_spot", "btc"]
+    trend_ids = ["us_spx", "cn_csi300", "us_y_10y", "gold_futures", "btc"]
     for inst in INSTRUMENT_LIST:
         if (
             inst.asset_class == AssetClass.EQUITY
@@ -1723,6 +1723,8 @@ def build_report_data(
                 if d <= expected and _finite_number(v)
             ]
 
+    chart_histories = {**usable_histories, "gold_futures": histories.get("gold_futures", [])}
+
     return {
         "report_date": report_date.isoformat(),
         "generated_at_utc": now_utc.isoformat(),
@@ -1762,7 +1764,7 @@ def build_report_data(
         "source_rows": source_rows,
         "charts": _charts_data(
             metrics,
-            usable_histories,
+            chart_histories,
             payload.get("cftc") or [],
             observations=observations,
             report_date=report_date,

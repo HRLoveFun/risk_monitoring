@@ -39,6 +39,7 @@ from daily_report.instruments import (
     INSTRUMENTS,
     INSTRUMENT_LIST,
     SNAPSHOT_INSTRUMENTS,
+    TREND_ONLY_INSTRUMENTS,
 )
 from daily_report.models import AssetClass, DataStatus, Observation, PriceType, QuoteSnapshot
 
@@ -251,6 +252,20 @@ def _obs_from_result(
             meta=meta,
         )
     return obs, bars
+
+
+def _gold_futures_from_result(
+    res: FetchResult, report_date: date, now_utc: datetime
+) -> list[tuple[date, float]]:
+    """Keep chart-only GC=F separate from quote and actual-contract history."""
+    if res.status != "ok":
+        return []
+    end = _expected_history_session(INSTRUMENTS["gold_futures"], report_date, now_utc)
+    points = {
+        d: float(value) for d, value in res.bars
+        if d <= end and is_trading_day("US", d) and _finite(value) and float(value) > 0
+    }
+    return sorted(points.items())[-120:]
 
 
 def _unit_of(inst: Any, res: FetchResult) -> str:
@@ -505,7 +520,7 @@ def _fetch_one(
                 result.meta = {**result.meta, **meta_extra}
                 break
             # Backup fallback on failure
-            if inst_id in CROSS_CHECK_STOOQ or inst.symbol in ("^GSPC", "^HSI", "^N225", "^FTSE"):
+            if inst_id in CROSS_CHECK_STOOQ or inst.symbol in ("^SPX", "^GSPC", "^HSI", "^N225", "^FTSE"):
                 backup = _restrict_result(StooqFetcher(http).fetch_history(inst.symbol), as_of)
                 if backup.status == "ok":
                     result = backup
@@ -540,6 +555,10 @@ def _fetch_one(
         as_of=as_of,
     )
     result = _restrict_result(result, as_of)
+    if inst_id == "eu_stoxx600":
+        from daily_report.fetchers.stoxx import apply_stoxx_official_backfill
+
+        result = apply_stoxx_official_backfill(inst_id, result, http=http, as_of=as_of)
     return inst_id, result, meta_extra
 
 
@@ -1412,7 +1431,7 @@ def collect_bundle(
         live_instruments = [
             i for i in INSTRUMENT_LIST
             if not i.computed and i.id not in SNAPSHOT_INSTRUMENTS
-        ]
+        ] + list(TREND_ONLY_INSTRUMENTS)
         history_pool = ThreadPoolExecutor(
             max_workers=min(HISTORY_MAX_WORKERS, max(1, len(live_instruments)))
         )
@@ -1584,6 +1603,9 @@ def collect_bundle(
                     error="collection_deadline_timeout",
                 )
                 extra = {"timed_out": True}
+            if inst_id == "gold_futures":
+                histories[inst_id] = _gold_futures_from_result(res, report_date, now_utc)
+                continue
             obs, bars = _obs_from_result(inst_id, res, report_date, now_utc)
             observations[inst_id] = obs
             histories[inst_id] = bars

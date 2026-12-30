@@ -63,7 +63,7 @@ _add("hk_hscei", "恒生中国企业指数", AssetClass.EQUITY, "equity_hk", "HK
 _add("hk_hstech", "恒生科技指数", AssetClass.EQUITY, "equity_hk", "HK", "^HSTECH", PriceType.INDEX_CLOSE, "点", "HK", is_p0=True, is_core=True)
 
 # United States
-_add("us_spx", "标普500", AssetClass.EQUITY, "equity_us", "US", "^GSPC", PriceType.INDEX_CLOSE, "点", "US", is_p0=True, is_core=True)
+_add("us_spx", "标普500", AssetClass.EQUITY, "equity_us", "US", "^SPX", PriceType.INDEX_CLOSE, "点", "US", fallback_symbols=("^GSPC",), is_p0=True, is_core=True)
 _add("us_ndx", "纳斯达克100", AssetClass.EQUITY, "equity_us", "US", "^NDX", PriceType.INDEX_CLOSE, "点", "US", is_p0=True, is_core=True)
 _add("us_ixic", "纳斯达克综合", AssetClass.EQUITY, "equity_us", "US", "^IXIC", PriceType.INDEX_CLOSE, "点", "US", is_p0=True, is_core=True)
 _add("us_dji", "道琼斯工业平均", AssetClass.EQUITY, "equity_us", "US", "^DJI", PriceType.INDEX_CLOSE, "点", "US", is_p0=True, is_core=True)
@@ -89,7 +89,7 @@ _add("au_asx200", "澳大利亚ASX200", AssetClass.EQUITY, "equity_au", "AU", "^
 _add("nz_nzx50", "新西兰NZX50", AssetClass.EQUITY, "equity_nz", "NZ", "^NZ50", PriceType.INDEX_CLOSE, "点", "NZ", is_p0=True, is_core=True)
 
 # Europe: pan-European and UK only
-_add("eu_stoxx600", "泛欧STOXX600", AssetClass.EQUITY, "equity_eu", "EU", "^STOXX", PriceType.INDEX_CLOSE, "点", "EU", is_p0=True, is_core=True)
+_add("eu_stoxx600", "泛欧STOXX600", AssetClass.EQUITY, "equity_eu", "EU", "^STOXX", PriceType.INDEX_CLOSE, "点", "SXXP", is_p0=True, is_core=True)
 _add("uk_ftse100", "英国富时100", AssetClass.EQUITY, "equity_uk", "UK", "^FTSE", PriceType.INDEX_CLOSE, "点", "UK", is_p0=True, is_core=True)
 
 # ---------------------------------------------------------------------------
@@ -164,7 +164,7 @@ _add("boe_policy", "英国央行银行利率", AssetClass.RATES, "rates_uk_polic
 # FX (quotes; currency strength is computed separately)
 # ---------------------------------------------------------------------------
 _fx = [
-    ("dxy", "美元指数DXY", "DX-Y.NYB", "USD", True),
+    ("dxy", "美元指数DXY", "^NYICDX", "USD", True),
     ("eurusd", "欧元/美元", "EURUSD=X", "EUR", True),
     ("usdjpy", "美元/日元", "USDJPY=X", "JPY", True),
     ("gbpusd", "英镑/美元", "GBPUSD=X", "GBP", True),
@@ -265,8 +265,26 @@ SNAPSHOT_INSTRUMENTS: tuple[str, ...] = (
     "gold_spot", "silver_spot", "btc",
 )
 
+GOLD_FUTURES_INSTRUMENT = Instrument(
+    id="gold_futures",
+    name_zh="黄金期货",
+    asset_class=AssetClass.COMMODITY,
+    group="trend_only",
+    market="US",
+    symbol="GC=F",
+    price_type=PriceType.FUTURES_CLOSE,
+    unit="美元/盎司",
+    calendar="US",
+    currency="USD",
+    source_priority=("yahoo",),
+    notes="仅用于近期走势图；COMEX黄金期货GC=F日线，不参与快照/现货/基差/指标/排名/风险评级",
+    display_precision=1,
+)
+
 INSTRUMENTS: dict[str, Instrument] = {i.id: i for i in _INSTRUMENTS}
+INSTRUMENTS["gold_futures"] = GOLD_FUTURES_INSTRUMENT
 INSTRUMENT_LIST: tuple[Instrument, ...] = tuple(_INSTRUMENTS)
+TREND_ONLY_INSTRUMENTS: tuple[Instrument, ...] = (GOLD_FUTURES_INSTRUMENT,)
 
 
 def get_instrument(instrument_id: str) -> Instrument:
