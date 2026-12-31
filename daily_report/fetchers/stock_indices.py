@@ -852,7 +852,11 @@ def fetch_stock_index_history(
     as_of: date | None = None,
     use_yfinance: bool = True,
 ) -> FetchResult | None:
-    """Return a verified history for the four scoped stock indices, else None."""
+    """Return verified history for a supported index, otherwise keep the vendor chain."""
+    if instrument_id == "jp_topx":
+        from daily_report.fetchers.topix import fetch_topix
+
+        return fetch_topix(http or HttpClient(), as_of or beijing_date())
     spec = _STOCK_INDEX_SPECS.get(instrument_id)
     if spec is None:
         return None

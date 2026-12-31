@@ -39,7 +39,6 @@ from daily_report.instruments import (
     INSTRUMENTS,
     INSTRUMENT_LIST,
     SNAPSHOT_INSTRUMENTS,
-    TREND_ONLY_INSTRUMENTS,
 )
 from daily_report.models import AssetClass, DataStatus, Observation, PriceType, QuoteSnapshot
 
@@ -254,20 +253,6 @@ def _obs_from_result(
     return obs, bars
 
 
-def _gold_futures_from_result(
-    res: FetchResult, report_date: date, now_utc: datetime
-) -> list[tuple[date, float]]:
-    """Keep chart-only GC=F separate from quote and actual-contract history."""
-    if res.status != "ok":
-        return []
-    end = _expected_history_session(INSTRUMENTS["gold_futures"], report_date, now_utc)
-    points = {
-        d: float(value) for d, value in res.bars
-        if d <= end and is_trading_day("US", d) and _finite(value) and float(value) > 0
-    }
-    return sorted(points.items())[-120:]
-
-
 def _unit_of(inst: Any, res: FetchResult) -> str:
     meta = res.meta or {}
     return str(meta.get("unit") or meta.get("price_unit") or inst.unit or "")
@@ -475,10 +460,12 @@ def _fetch_one(
                 )
                 result = res
                 break
-            res = _restrict_result(
-                GlobalRatesFetcher(http, use_yfinance=use_yfinance).fetch_history(inst.symbol),
-                as_of,
-            )
+            global_rates = GlobalRatesFetcher(http, use_yfinance=use_yfinance)
+            if inst.symbol in ("JP2Y", "JP10Y", "JP30Y"):
+                raw_res = global_rates.fetch_history(inst.symbol, as_of=as_of)
+            else:
+                raw_res = global_rates.fetch_history(inst.symbol)
+            res = _restrict_result(raw_res, as_of)
             if res.status == "ok":
                 result = res
                 break
@@ -1431,7 +1418,7 @@ def collect_bundle(
         live_instruments = [
             i for i in INSTRUMENT_LIST
             if not i.computed and i.id not in SNAPSHOT_INSTRUMENTS
-        ] + list(TREND_ONLY_INSTRUMENTS)
+        ]
         history_pool = ThreadPoolExecutor(
             max_workers=min(HISTORY_MAX_WORKERS, max(1, len(live_instruments)))
         )
@@ -1603,9 +1590,6 @@ def collect_bundle(
                     error="collection_deadline_timeout",
                 )
                 extra = {"timed_out": True}
-            if inst_id == "gold_futures":
-                histories[inst_id] = _gold_futures_from_result(res, report_date, now_utc)
-                continue
             obs, bars = _obs_from_result(inst_id, res, report_date, now_utc)
             observations[inst_id] = obs
             histories[inst_id] = bars

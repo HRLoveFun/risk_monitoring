@@ -512,7 +512,7 @@ def compute_fx_strength(returns_1d_pct: dict[str, float]) -> dict[str, Any]:
     base_ccy_pairs = {
         "JPY": "usdjpy", "CHF": "usdchf", "CAD": "usdcad", "NOK": "usdnok",
         "SEK": "usdsek", "CNY": "usdcny", "CNH": "usdcnh", "KRW": "usdkrw",
-        "SGD": "usdsgd", "MYR": "usdmyr", "VND": "usdvnd",
+        "SGD": "usdsgd",
     }
     normalized_returns = {
         str(k).lower(): v for k, v in returns_1d_pct.items()

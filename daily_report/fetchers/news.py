@@ -122,6 +122,94 @@ def safe_url(value: Any) -> str:
     return ""
 
 
+_EVENT_ACTIVITY_RE = re.compile(
+    r"论坛|研讨会|开发者(?:年会|大会|峰会)|(?:产业|行业|科技|创新|技术|智能|软件|互联网|投资者)(?:大会|峰会)"
+)
+_CENTRAL_HOST_RE = re.compile(
+    r"国务院|中共中央|中央人民政府|国家发改委|国家发展改革委|国家发展和改革委员会|"
+    r"国家统计局|中国人民银行|财政部|外交部|商务部|工信部|工业和信息化部|科技部|"
+    r"教育部|农业农村部|交通运输部|生态环境部|国家金融监督管理总局|中国证监会|"
+    r"国家[\u4e00-\u9fff]{1,8}(?:委员会|总局|总署|局)|中央政府|联邦政府|财政省|白宫"
+)
+
+
+def is_excluded_forum_event(title: Any) -> bool:
+    """Use the event title, never a mention in the article body, to identify listings."""
+    text = sanitize_text(title, 200)
+    if not _EVENT_ACTIVITY_RE.search(text):
+        return False
+    # A policy announcement or speech at a forum is news in its own right.
+    if re.search(r"发表(?:讲话|演讲|致辞)|指出|强调|回应|警告|呼吁|提议|发布报告", text):
+        return False
+    if re.search(r"表示|宣布|透露|预计", text) and not re.search(r"举[办行]|开幕|召开", text):
+        return False
+    host = _CENTRAL_HOST_RE.pattern
+    organized = r"(?:主办|举办|召开|牵头|组织|联合主办|联合举办)"
+    if re.search(rf"(?:{host})(?:等(?:部门|单位|部委))?(?:联合|共同)?\s*{organized}", text):
+        return False
+    if re.search(rf"(?:主办方?|举办方?|主办单位|组织方)[：:为\s]*(?:{host})", text):
+        return False
+    return True
+
+
+EVENT_CATEGORIES: tuple[str, ...] = (
+    "宏观数据",
+    "地缘政治",
+    "央行与政策",
+    "首次公开发行",
+    "企业动态",
+    "市场安排",
+    "其他",
+)
+
+
+_IPO_RE = re.compile(
+    r"首次公开(?:发行|募股)|(?<![A-Za-z])IPO(?![A-Za-z])|招股(?:书|价|期)?|新股(?:发行|申购|上市|定价)|"
+    r"(?:交易所|主板|创业板|科创板|港交所|纳斯达克|纽交所|北交所)(?:挂牌)?上市|上市首日",
+    re.IGNORECASE,
+)
+_MACRO_DATA_RE = re.compile(
+    r"(?<![A-Za-z])(?:CPI|PPI|GDP|PMI|PCE|M[0123]|ZEW|IFO|ISM|ADP|JOLTS|CFTC|EIA|API)(?![A-Za-z])|"
+    r"非农|失业|就业|薪资|零售|工业产出|工业增加值|贸易(?:帐|账|差额)|进出口|出口额|进口额|通胀|物价|房价|"
+    r"新屋|营建许可|住宅销售|成屋|耐用品订单|工厂订单|库存|钻井|消费者信心|景气|经常帐|外汇储备|"
+    r"社融|社会融资|信贷|货币供应|财政收入|财政支出|经济增速|经济数据|工业利润|用电量|产能利用率|全球支付.*占比|国际收支|采购经理指数",
+    re.IGNORECASE,
+)
+_CENTRAL_POLICY_RE = re.compile(
+    r"央行|人民银行|美联储|联储|FOMC|欧洲央行|日银|日本银行|英格兰银行|利率决议|议息|加息|降息|"
+    r"货币政策|缩表|扩表|逆回购|MLF|LPR|准备金|降准|中央经济工作会议|政治局|国务院|全国两会|"
+    r"财政政策|预算案|税改|税收政策|医保局|国标|法(?:案)?.{0,20}施行|监管政策|监管规则|交易规则|证监会|改革|新规|实施细则|生效", re.I
+)
+_GEO_POLITICS_RE = re.compile(
+    r"地缘|战争|军事|导弹|空袭|冲突|停火|和谈|制裁|出口管制|禁(?:止)?(?:进|出)口|禁运|关税|贸易战|外交|会晤|会谈|访问|"
+    r"北约|联合国|安理会|G7|G20|选举|大选|公投|政府停摆|政变|俄乌|轮值主席|欧盟峰会", re.I
+)
+_CORPORATE_RE = re.compile(
+    r"财报|业绩|营收|净利|盈利|分红|派息|股息|回购|增发|配股|可转债|并购|收购|重组|股东大会|"
+    r"订单|投产|融资|股权|解禁|减持|增持|退市|停牌|复牌|集团|公司|上市|涨价|调价|调涨|售价|降价",
+)
+
+
+def classify_event_category(name: Any) -> str:
+    """Deterministically map an upcoming macro event name to a category."""
+    text = sanitize_text(name, 200)
+    if not text:
+        return "其他"
+    if _IPO_RE.search(text) and not re.search(r"增发|非公开发行|发行债券|配股|再次上市|二次上市", text):
+        return "首次公开发行"
+    if _MACRO_DATA_RE.search(text):
+        return "宏观数据"
+    if _GEO_POLITICS_RE.search(text):
+        return "地缘政治"
+    if _CENTRAL_POLICY_RE.search(text):
+        return "央行与政策"
+    if re.search(r"休市|提前收市|交易时间调整|暂停交易", text):
+        return "市场安排"
+    if _CORPORATE_RE.search(text):
+        return "企业动态"
+    return "其他"
+
+
 def event_hash(source: str, published_at: str, title: str) -> str:
     raw = f"{source}|{published_at[:16]}|{sanitize_text(title, 200).lower()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
@@ -147,6 +235,8 @@ def _parse_live_item(item: Any, *, fetched_at: datetime) -> dict[str, Any] | Non
     )
     raw_title = _pick_value(item, ("title",))
     title = _clean_text(raw_title if raw_title not in (None, "") else content[:80], 160)
+    if is_excluded_forum_event(title):
+        return None
     h = event_hash(source, published.isoformat(), title)
     return {
         "event_hash": h,
@@ -408,7 +498,7 @@ def _parse_information_flow(
             content.get("title") if isinstance(content, dict) else ""
         )
         title = _clean_text(raw_title, 160)
-        if not title:
+        if not title or is_excluded_forum_event(title):
             continue
         published = _parse_dt_any(_pick_value(item, ("display_time", "created_at")))
         if published is None:
@@ -452,7 +542,7 @@ def parse_macro_events(payload: Any, *, fetched_at: datetime) -> list[dict[str, 
         if not isinstance(item, dict):
             continue
         name = _clean_text(_pick_value(item, ("name", "event", "title")), 160)
-        if not name:
+        if not name or is_excluded_forum_event(name):
             continue
         time_raw = _pick_value(item, ("event_time_utc", "event_time", "date", "time"))
         release_raw = _pick_value(item, ("release_time_utc", "release_time")) or time_raw
@@ -532,7 +622,7 @@ def parse_wallstreetcn_macrodatas(
         if window_end is not None and published > window_end:
             continue
         name = _macro_display_name(item)
-        if not name:
+        if not name or is_excluded_forum_event(name):
             continue
         country = _clean_text(_pick_value(item, ("country", "region")) or "", 40)
         actual = _fmt_macro(_pick_value(item, ("actual",)))
@@ -565,6 +655,12 @@ def parse_wallstreetcn_macrodatas(
 def _select_macro_events(
     events: list[dict[str, Any]], *, now_utc: datetime, limit: int
 ) -> list[dict[str, Any]]:
+    events = [
+        ev
+        for ev in events
+        if not is_excluded_forum_event(ev.get("name") or ev.get("title"))
+    ]
+
     def rank(ev: dict[str, Any]) -> tuple[int, int, int, float]:
         importance = _integer_importance(ev.get("importance"))
         actual = 1 if str(ev.get("actual") or "").strip() else 0

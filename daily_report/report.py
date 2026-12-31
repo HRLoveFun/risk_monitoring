@@ -21,7 +21,11 @@ from daily_report.calendar import (
     to_beijing,
 )
 from daily_report.config import Settings
-from daily_report.fetchers.news import associate_events_with_close, sanitize_text
+from daily_report.fetchers.news import (
+    associate_events_with_close,
+    is_excluded_forum_event,
+    sanitize_text,
+)
 from daily_report.instruments import (
     CFTC_MARKETS,
     FUTURES_FAMILIES,
@@ -1165,6 +1169,8 @@ def _associate_news(
         closes[market] = market_close_utc(market, prev)
     out = []
     for e in news:
+        if is_excluded_forum_event(e.get("title")):
+            continue
         published = _parse_dt(e.get("published_at_utc"))
         if cutoff is not None and published is not None and published > cutoff:
             continue
@@ -1464,7 +1470,7 @@ def _charts_data(
                         "basis": hl.get("high_low_basis") or hl.get("basis"),
                     }
                 )
-    trend_ids = ["us_spx", "cn_csi300", "us_y_10y", "gold_futures", "btc"]
+    trend_ids = ["us_spx", "cn_csi300"]
     for inst in INSTRUMENT_LIST:
         if (
             inst.asset_class == AssetClass.EQUITY
@@ -1627,7 +1633,10 @@ def build_report_data(
     actual_collection = _parse_dt(payload.get("actual_collection_time_utc"))
     cutoff = min(actual_collection or now_utc, report_freeze)
     news = _associate_news(list(payload.get("news") or []), report_date, cutoff=cutoff)
-    raw_macro = list(payload.get("macro") or [])
+    raw_macro = [
+        ev for ev in payload.get("macro") or []
+        if not is_excluded_forum_event(ev.get("name") or ev.get("title"))
+    ]
     macro = []
     for ev in raw_macro:
         t = _parse_dt(ev.get("event_time_utc") or ev.get("release_time_utc"))
@@ -1723,8 +1732,6 @@ def build_report_data(
                 if d <= expected and _finite_number(v)
             ]
 
-    chart_histories = {**usable_histories, "gold_futures": histories.get("gold_futures", [])}
-
     return {
         "report_date": report_date.isoformat(),
         "generated_at_utc": now_utc.isoformat(),
@@ -1764,7 +1771,7 @@ def build_report_data(
         "source_rows": source_rows,
         "charts": _charts_data(
             metrics,
-            chart_histories,
+            usable_histories,
             payload.get("cftc") or [],
             observations=observations,
             report_date=report_date,

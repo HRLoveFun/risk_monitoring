@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import threading
 import weakref
 from datetime import date, timedelta
 from typing import Any
 
+from daily_report.calendar import previous_trading_day
 from daily_report.fetchers.fred import FredFetcher
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult, YahooFetcher
@@ -583,6 +585,12 @@ class GlobalRatesFetcher:
     }
     BIS_URL = "https://stats.bis.org/api/v1/data/WS_CBPOL/D.{area}?format=csv&lastNObservations=2"
     MOF_JGB_URL = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"
+    MOF_JGB_HISTORY_URL = (
+        "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/"
+        "historical/jgbcme_all.csv"
+    )
+    PIPEWORX_JGB_URL = "https://gateway.pipeworx.io/v1/tools/jgb_yield_history"
+    JGB_LOOKBACK_DAYS = 400
     MOF_SERIES = {
         "JP2Y": "2Y",
         "JP10Y": "10Y",
@@ -671,6 +679,106 @@ class GlobalRatesFetcher:
         except Exception as exc:  # noqa: BLE001
             return FetchResult(bars=[], source="mof", status="not_available", error=type(exc).__name__)
 
+    def _mof_csv_bars(
+        self, url: str, tenor: str
+    ) -> tuple[list[tuple[date, float]], str | None]:
+        try:
+            resp = _cached_http_get(
+                self.http, ("jgb_mof_csv", url), url, headers={"Accept": "text/csv"}
+            )
+            if resp.status != 200:
+                return [], f"HTTP{resp.status}"
+            bars = parse_mof_jgb_csv(resp.text, tenor)
+            if not bars:
+                return [], "empty/unrecognized payload"
+            return bars, None
+        except Exception as exc:  # noqa: BLE001
+            return [], type(exc).__name__
+
+    def _fetch_jgb(self, series_id: str, as_of: date) -> FetchResult:
+        tenor = self.MOF_SERIES[series_id]
+        # as_of is the target trading session. Its next-business-day release
+        # (09:30 JST) is after the 07:40 Beijing freeze, even on a late run.
+        cap = previous_trading_day("JP", as_of)
+        start = cap - timedelta(days=self.JGB_LOOKBACK_DAYS)
+        base = {
+            "series": series_id, "tenor": tenor,
+            "from": start.isoformat(), "to": cap.isoformat(),
+        }
+        pipe_bars: list[tuple[date, float]] = []
+        reason = ""
+        try:
+            resp = self.http.post_json(
+                self.PIPEWORX_JGB_URL,
+                {"tenor": tenor, "from": start.isoformat(), "to": cap.isoformat(), "limit": 500},
+            )
+            payload = resp.json() if resp.status == 200 else None
+            if not (
+                isinstance(payload, dict) and payload.get("found") is True
+                and payload.get("tenor") == tenor and payload.get("unit") == "percent"
+                and payload.get("truncated") is False and isinstance(payload.get("rows"), list)
+            ):
+                raise ValueError("invalid JGB response")
+            data_date = _parse_date(payload.get("data_as_of"))
+            if data_date is None:
+                raise ValueError("missing JGB date")
+            vals = {}
+            for rec in payload["rows"]:
+                if not isinstance(rec, dict) or isinstance(rec.get("yield_pct"), bool):
+                    continue
+                d = _parse_date(rec.get("date"))
+                value = _parse_float(rec.get("yield_pct"))
+                if d and start <= d <= min(cap, data_date) and value is not None and math.isfinite(value):
+                    vals[d] = value
+            pipe_bars = sorted(vals.items())
+            if cap in vals and len(vals) >= 220 and pipe_bars[0][0] <= cap - timedelta(days=365):
+                return FetchResult(
+                    bars=pipe_bars, source="pipeworx", status="ok",
+                    meta={**base, "unit": "percent", "url": self.PIPEWORX_JGB_URL,
+                          "primary_source": "pipeworx", "data_as_of": data_date.isoformat()},
+                )
+            reason = "lagging" if cap not in vals else "insufficient_history"
+        except Exception as exc:  # noqa: BLE001
+            reason = type(exc).__name__
+
+        official: dict[date, float] = {}
+        errors: list[str] = []
+        for url in (self.MOF_JGB_HISTORY_URL, self.MOF_JGB_URL):
+            rows, err = self._mof_csv_bars(url, tenor)
+            if err:
+                errors.append(err)
+            for d, v in rows:
+                if math.isfinite(v) and start <= d <= cap:
+                    official[d] = v
+        if not official:
+            if pipe_bars:
+                return FetchResult(
+                    bars=pipe_bars, source="pipeworx", status="ok",
+                    meta={
+                        **base, "unit": "percent",
+                        "url": self.PIPEWORX_JGB_URL,
+                        "primary_source": "pipeworx",
+                        "fallback_failed": True, "fallback_reason": reason,
+                    },
+                )
+            return FetchResult(
+                bars=[], source="mof", status="not_available",
+                error=f"pipeworx:{reason};mof:{','.join(errors) or 'empty'}",
+                meta={**base, "primary_source": "mof"},
+            )
+        merged = dict(pipe_bars)
+        merged.update(official)
+        provider = "mof" if max(merged) in official else "pipeworx"
+        return FetchResult(
+            bars=sorted(merged.items()), source=provider, status="ok",
+            meta={
+                **base, "url": self.MOF_JGB_URL if provider == "mof" else self.PIPEWORX_JGB_URL,
+                "urls": [self.MOF_JGB_HISTORY_URL, self.MOF_JGB_URL],
+                "primary_source": provider, "fallback": "mof", "unit": "percent",
+                "fallback_reason": reason,
+            },
+        )
+
     def _fetch_bundesbank(self, series_id: str) -> FetchResult:
         series = self.BUNDESBANK_SERIES[series_id]
         url = self.BUNDESBANK_URL.format(series=series)
@@ -733,11 +841,15 @@ class GlobalRatesFetcher:
         except Exception as exc:  # noqa: BLE001
             return FetchResult(bars=[], source="banque_de_france", status="not_available", error=type(exc).__name__)
 
-    def fetch_history(self, series_id: str) -> FetchResult:
+    def fetch_history(
+        self, series_id: str, *, as_of: date | None = None
+    ) -> FetchResult:
         key = self.SERIES_ALIASES.get(series_id, series_id)
         if key in self.BIS_SYMBOLS:
             return self._fetch_bis(key)
         if key in self.MOF_SERIES:
+            if as_of is not None:
+                return self._fetch_jgb(key, as_of)
             return self._fetch_mof(key)
         if key in self.BUNDESBANK_SERIES:
             return self._fetch_bundesbank(key)

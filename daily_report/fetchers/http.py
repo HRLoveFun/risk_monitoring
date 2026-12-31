@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -81,6 +82,46 @@ class HttpClient:
                 f"HTTP 请求失败: {type(last_err).__name__}"
             ) from None
         raise RuntimeError(f"HTTP 请求失败 {url}: {type(last_err).__name__}") from last_err
+
+    def post_json(
+        self,
+        url: str,
+        payload: Any,
+        *,
+        headers: dict[str, str] | None = None,
+        form: bool = False,
+    ) -> HttpResponse:
+        """Single-attempt POST expecting JSON. Avoid logging the URL or payload."""
+        req_headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded" if form else "application/json",
+        }
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            url,
+            data=(urllib.parse.urlencode(payload) if form else json.dumps(payload)).encode("utf-8"),
+            headers=req_headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                raw = resp.read(self.max_bytes)
+                return HttpResponse(
+                    status=int(getattr(resp, "status", 200)),
+                    text=raw.decode("utf-8", errors="replace"),
+                    url=_public_url(url),
+                )
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(self.max_bytes)
+            return HttpResponse(
+                status=int(exc.code),
+                text=raw.decode("utf-8", errors="replace"),
+                url=_public_url(url),
+            )
+        except Exception as exc:  # noqa: BLE001 - network boundary
+            raise RuntimeError(f"HTTP POST 请求失败: {type(exc).__name__}") from None
 
     def _get_once(
         self, url: str, headers: dict[str, str], *, sensitive: bool = False

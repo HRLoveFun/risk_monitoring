@@ -107,9 +107,9 @@ for _id, _name, _series, _market, _p0 in [
 _add("us_term_premium_10y", "美国10年期期限溢价(ACM)", AssetClass.RATES, "rates_term_premium", "US", "ACMTP10", PriceType.YIELD_PCT, "%", "US", source_priority=("fred",), display_precision=1, notes="纽约联储ACM 10年期期限溢价")
 
 for _id, _name, _series, _market, _p0, _notes in [
-    ("jp_y_10y", "日本10年期国债收益率", "JP10Y", "JP", True, "日本财务省JGB日频"),
-    ("jp_y_2y", "日本2年期国债收益率", "JP2Y", "JP", False, "日本财务省JGB日频"),
-    ("jp_y_30y", "日本30年期国债收益率", "JP30Y", "JP", False, "日本财务省JGB日频"),
+    ("jp_y_10y", "日本10年期国债收益率", "JP10Y", "JP", True, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
+    ("jp_y_2y", "日本2年期国债收益率", "JP2Y", "JP", False, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
+    ("jp_y_30y", "日本30年期国债收益率", "JP30Y", "JP", False, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
     ("de_y_10y", "德国10年期国债收益率", "DE10Y", "DE", True, "德国央行BBSSY日频"),
     ("de_y_2y", "德国2年期国债收益率", "DE2Y", "DE", False, "德国央行BBSSY日频"),
     ("de_y_30y", "德国30年期国债收益率", "DE30Y", "DE", False, "德国央行BBSSY日频"),
@@ -178,8 +178,6 @@ _fx = [
     ("usdcnh", "美元/离岸人民币", "USDCNH=X", "CNH", True),
     ("usdkrw", "美元/韩元", "USDKRW=X", "KRW", False),
     ("usdsgd", "美元/新加坡元", "USDSGD=X", "SGD", False),
-    ("usdmyr", "美元/马来西亚林吉特", "USDMYR=X", "MYR", False),
-    ("usdvnd", "美元/越南盾", "USDVND=X", "VND", False),
 ]
 for _id, _name, _symbol, _ccy, _p0 in _fx:
     _add(_id, _name, AssetClass.FX, "fx_major", "GLOBAL", _symbol, PriceType.FX, "报价", "GLOBAL", currency=_ccy, is_p0=_p0, is_core=_p0, display_precision=1)
@@ -261,30 +259,12 @@ CFTC_MARKETS: list[dict[str, str]] = [
 # 07:30 Beijing snapshot universe (FX / spot / BTC)
 SNAPSHOT_INSTRUMENTS: tuple[str, ...] = (
     "dxy", "eurusd", "usdjpy", "gbpusd", "usdchf", "audusd", "nzdusd", "usdcad",
-    "usdnok", "usdsek", "usdcny", "usdcnh", "usdkrw", "usdsgd", "usdmyr", "usdvnd",
+    "usdnok", "usdsek", "usdcny", "usdcnh", "usdkrw", "usdsgd",
     "gold_spot", "silver_spot", "btc",
 )
 
-GOLD_FUTURES_INSTRUMENT = Instrument(
-    id="gold_futures",
-    name_zh="黄金期货",
-    asset_class=AssetClass.COMMODITY,
-    group="trend_only",
-    market="US",
-    symbol="GC=F",
-    price_type=PriceType.FUTURES_CLOSE,
-    unit="美元/盎司",
-    calendar="US",
-    currency="USD",
-    source_priority=("yahoo",),
-    notes="仅用于近期走势图；COMEX黄金期货GC=F日线，不参与快照/现货/基差/指标/排名/风险评级",
-    display_precision=1,
-)
-
 INSTRUMENTS: dict[str, Instrument] = {i.id: i for i in _INSTRUMENTS}
-INSTRUMENTS["gold_futures"] = GOLD_FUTURES_INSTRUMENT
 INSTRUMENT_LIST: tuple[Instrument, ...] = tuple(_INSTRUMENTS)
-TREND_ONLY_INSTRUMENTS: tuple[Instrument, ...] = (GOLD_FUTURES_INSTRUMENT,)
 
 
 def get_instrument(instrument_id: str) -> Instrument:
