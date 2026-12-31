@@ -29,6 +29,7 @@ MARKET_TIMEZONES: dict[str, str] = {
     "UK": "Europe/London",
     "EU": "Europe/Brussels",
     "SXXP": "Europe/Brussels",
+    "EUREX": "Europe/Brussels",
     "GLOBAL": "UTC",
 }
 
@@ -46,6 +47,7 @@ MARKET_CLOSE_LOCAL: dict[str, time] = {
     "UK": time(16, 30),
     "EU": time(17, 30),
     "SXXP": time(17, 30),
+    "EUREX": time(17, 30),
 }
 
 # TSE extended its cash session close from 15:00 to 15:30 on 2024-11-05.
@@ -287,6 +289,11 @@ def _sxxp_holidays(year: int) -> set[date]:
     return _eu_holidays(year) - {date(year, 5, 1)}
 
 
+def _eurex_holidays(year: int) -> set[date]:
+    """Eurex is closed on EU holidays plus Christmas Eve and New Year's Eve."""
+    return _eu_holidays(year) | {date(year, 12, 24), date(year, 12, 31)}
+
+
 def is_holiday(market: str, day: date) -> bool:
     m = market.upper()
     if day.weekday() >= 5:
@@ -295,10 +302,14 @@ def is_holiday(market: str, day: date) -> bool:
         return day in _us_holidays(day.year)
     if m == "UK":
         return day in _uk_holidays(day.year)
+    if m == "FX":
+        return (day.month, day.day) in {(1, 1), (12, 25)}
     if m in ("EU", "GLOBAL"):
         return day in _eu_holidays(day.year) if m == "EU" else False
     if m == "SXXP":
         return day in _sxxp_holidays(day.year)
+    if m == "EUREX":
+        return day in _eurex_holidays(day.year)
     table = _HOLIDAYS.get(m)
     if table is not None:
         return day in table
@@ -320,6 +331,11 @@ def last_trading_day(market: str, on_or_before: date, max_lookback: int = 20) ->
 
 def previous_trading_day(market: str, day: date) -> date:
     return last_trading_day(market, day - timedelta(days=1))
+
+
+def market_date_for_report(report_date: date) -> date:
+    """Previous GLOBAL business day for a Beijing delivery business date."""
+    return previous_trading_day("GLOBAL", report_date)
 
 
 def _is_us_early_close(day: date) -> bool:
@@ -434,14 +450,14 @@ def parse_now(value: str | None) -> datetime:
 
 
 def schedule_times_utc(report_date: date) -> dict[str, datetime]:
-    """07:30 snapshot, 07:40 freeze, 08:00 delivery in Beijing time."""
+    """09:00 snapshot, 09:10 freeze, 09:30 delivery in Beijing time."""
     def bj(hour: int, minute: int) -> datetime:
         return datetime(report_date.year, report_date.month, report_date.day, hour, minute, tzinfo=BEIJING).astimezone(UTC)
 
     return {
-        "snapshot": bj(7, 30),
-        "freeze": bj(7, 40),
-        "deliver": bj(8, 0),
+        "snapshot": bj(9, 0),
+        "freeze": bj(9, 10),
+        "deliver": bj(9, 30),
     }
 
 

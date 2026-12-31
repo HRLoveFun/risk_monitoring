@@ -14,11 +14,10 @@ from daily_report.calendar import (
     is_half_day,
     is_holiday,
     is_trading_day,
-    last_trading_day,
     market_close_utc,
+    market_date_for_report,
     previous_trading_day,
     schedule_times_utc,
-    to_beijing,
 )
 from daily_report.config import Settings
 from daily_report.fetchers.news import (
@@ -46,7 +45,6 @@ from daily_report.models import (
     DataStatus,
     Observation,
     PriceType,
-    QuoteSnapshot,
     ReportStatus,
 )
 from daily_report.quality import expected_session_date
@@ -99,14 +97,6 @@ def _parse_dt(v: Any) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _ensure_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
 def _is_yield(price_type: Any) -> bool:
     return str(price_type) in (
         PriceType.YIELD_PCT.value,
@@ -125,17 +115,31 @@ def _is_crypto_instrument(inst: Any) -> bool:
     )
 
 
-def _is_snapshot_instrument(inst: Any) -> bool:
+def _is_fx_or_spot_instrument(inst: Any) -> bool:
     return (
-        _is_crypto_instrument(inst)
-        or inst.asset_class == AssetClass.FX
-        or inst.price_type in (PriceType.FX, PriceType.SPOT, PriceType.CRYPTO)
+        inst.asset_class == AssetClass.FX
+        or inst.price_type in (PriceType.FX, PriceType.SPOT)
     )
 
 
+def _requires_daily_close(inst: Any) -> bool:
+    return _is_crypto_instrument(inst) or _is_fx_or_spot_instrument(inst)
+
+
+def _is_daily_close_obs(inst: Any, obs: Observation | None) -> bool:
+    if not _requires_daily_close(inst):
+        return True
+    if obs is None:
+        return False
+    meta = obs.meta if isinstance(obs.meta, dict) else {}
+    return meta.get("daily_close") is True
+
+
 def _metric_calendar(inst: Any) -> str:
-    if _is_snapshot_instrument(inst):
-        return "GLOBAL"
+    if _is_crypto_instrument(inst):
+        return "CRYPTO"
+    if _is_fx_or_spot_instrument(inst):
+        return "FX"
     if inst.calendar == "GLOBAL":
         if inst.price_type in (PriceType.FUTURES_CLOSE, PriceType.FUTURES_SETTLEMENT) or inst.group == "commodity":
             return "US"
@@ -145,379 +149,6 @@ def _metric_calendar(inst: Any) -> str:
 
 def _freeze_cutoff(report_date: date) -> datetime:
     return schedule_times_utc(report_date)["freeze"]
-
-
-def _quote_is_valid(quote: QuoteSnapshot | None, inst: Any, report_date: date) -> bool:
-    if quote is None:
-        return False
-    if quote.meta.get("excluded_reason"):
-        return False
-    if quote.status != DataStatus.OK:
-        return False
-    if quote.price is None or not _finite_number(quote.price):
-        return False
-    if not _is_yield(inst.price_type) and float(quote.price) <= 0:
-        return False
-    captured = _ensure_utc(quote.captured_at_utc)
-    if captured is None:
-        return False
-    if captured > _freeze_cutoff(report_date):
-        return False
-    if to_beijing(captured).date() != report_date:
-        return False
-    return True
-
-
-def _snapshot_previous_date(quote: QuoteSnapshot, inst: Any) -> date | None:
-    captured = _ensure_utc(quote.captured_at_utc)
-    if captured is None:
-        return None
-    meta = quote.meta or {}
-    prev_time = _parse_dt(
-        meta.get("previous_quote_time_utc")
-        or meta.get("previous_captured_at_utc")
-        or meta.get("baseline_time_utc")
-    )
-    if prev_time is not None:
-        return to_beijing(prev_time).date()
-    if quote.previous_price is not None and _finite_number(quote.previous_price):
-        # Explicit actual 24h previous Beijing date; never rename Sunday to Friday.
-        return to_beijing(captured - timedelta(hours=24)).date()
-    return None
-
-
-def _snapshot_series_from_quote(
-    quote: QuoteSnapshot, inst: Any, report_date: date
-) -> list[tuple[date, float]]:
-    if quote.price is None or not _finite_number(quote.price):
-        return []
-    price = float(quote.price)
-    captured = _ensure_utc(quote.captured_at_utc)
-    if captured is None:
-        return []
-    current_d = to_beijing(captured).date()
-    by_date: dict[date, float] = {current_d: price}
-    prev = quote.previous_price
-    if prev is not None and _finite_number(prev) and float(prev) > 0:
-        prev_d = _snapshot_previous_date(quote, inst)
-        if prev_d is not None:
-            by_date[prev_d] = float(prev)
-    return sorted(by_date.items())
-
-
-def _same_basis_snapshot_history(
-    histories: dict[str, list[tuple[date, float]]],
-    quote: QuoteSnapshot,
-    inst: Any,
-    obs: Observation | None,
-    report_date: date,
-) -> list[tuple[date, float]]:
-    raw = histories.get(inst.id) or []
-    if not raw:
-        return []
-    captured = _ensure_utc(quote.captured_at_utc)
-    if captured is None:
-        return []
-    current_d = to_beijing(captured).date()
-    meta = quote.meta or {}
-    obs_meta = obs.meta if obs is not None and isinstance(obs.meta, dict) else {}
-    marked = bool(
-        obs_meta.get("is_snapshot")
-        or meta.get("is_snapshot")
-        or meta.get("snapshot_history_basis")
-        or meta.get("snapshot_basis")
-        or obs_meta.get("snapshot_history_basis")
-        or "snapshot" in str(getattr(obs, "source", "") or "").lower()
-        or "snapshot" in str(quote.source or "").lower()
-    )
-    if not marked:
-        return []
-    # Stored snapshot-basis history: only strictly earlier Beijing dates; the
-    # current snapshot date/value always comes from the live quote (no daily or
-    # future bar can overwrite it).
-    candidates = {
-        d: float(v)
-        for d, v in raw
-        if d < current_d and d <= report_date and _finite_number(v)
-    }
-    if not candidates:
-        return []
-    explicit = bool(
-        obs_meta.get("snapshot_history_basis")
-        or meta.get("snapshot_history_basis")
-    )
-    prev_d = _snapshot_previous_date(quote, inst)
-    prev_price = quote.previous_price
-    if prev_price is not None and _finite_number(prev_price) and float(prev_price) > 0:
-        # Verify the stored history actually shares the live quote's explicit
-        # 24h baseline date and value before merging multi-period calculations.
-        if prev_d is None or prev_d not in candidates:
-            return []
-        if abs(candidates[prev_d] / float(prev_price) - 1.0) > 0.001:
-            return []
-    elif not explicit:
-        return []
-    return sorted(candidates.items())
-
-
-def _merged_snapshot_series(
-    quote: QuoteSnapshot,
-    inst: Any,
-    report_date: date,
-    histories: dict[str, list[tuple[date, float]]] | None = None,
-    obs: Observation | None = None,
-) -> list[tuple[date, float]]:
-    by_date: dict[date, float] = {}
-    if histories:
-        for d, v in _same_basis_snapshot_history(histories, quote, inst, obs, report_date):
-            by_date[d] = float(v)
-    for d, v in _snapshot_series_from_quote(quote, inst, report_date):
-        by_date[d] = float(v)
-    return sorted(by_date.items())
-
-
-def _snapshot_metrics(
-    inst: Any,
-    quote: QuoteSnapshot,
-    report_date: date,
-    *,
-    histories: dict[str, list[tuple[date, float]]] | None = None,
-    obs: Observation | None = None,
-) -> dict[str, Any]:
-    captured = _ensure_utc(quote.captured_at_utc)
-    meta = quote.meta if isinstance(quote.meta, dict) else {}
-    price = (
-        float(quote.price)
-        if quote.price is not None and _finite_number(quote.price)
-        else None
-    )
-    prev = (
-        float(quote.previous_price)
-        if quote.previous_price is not None
-        and _finite_number(quote.previous_price)
-        and float(quote.previous_price) > 0
-        else None
-    )
-    reference_change: float | None = None
-    if price is not None and prev is not None and prev != 0:
-        candidate = (price / prev - 1.0) * 100.0
-        if math.isfinite(candidate):
-            reference_change = candidate
-
-    # Real baseline time (never use request completion time as quote time).
-    time_keys = (
-        "previous_quote_time_utc",
-        "previous_captured_at_utc",
-        "baseline_time_utc",
-    )
-    baseline_time_explicit = any(k in meta for k in time_keys)
-    baseline_time: datetime | None = None
-    if baseline_time_explicit:
-        for k in time_keys:
-            if meta.get(k):
-                baseline_time = _parse_dt(meta.get(k))
-                break
-    baseline_bj = to_beijing(baseline_time) if baseline_time is not None else None
-    is_crypto = _is_crypto_instrument(inst)
-
-    # Classify the baseline against the adjacent expected snapshot:
-    # FX/spot -> previous GLOBAL trading day; BTC -> strict 24h clock.
-    cross_period = False
-    invalid_baseline = False
-    adjacent_session = False
-    is_24h = False
-    basis = "snapshot_unavailable"
-    change_label = "—"
-    reference_available = False
-    baseline_display: datetime | None = None
-    one_d_status = "insufficient_history"
-
-    if prev is not None:
-        if baseline_time_explicit:
-            if (
-                baseline_time is None
-                or captured is None
-                or baseline_time >= captured
-            ):
-                invalid_baseline = True
-                basis = "snapshot_unavailable"
-                change_label = "—"
-                reference_available = False
-                one_d_status = "invalid_baseline_time"
-            elif is_crypto:
-                delta = captured - baseline_time
-                if abs(delta.total_seconds() - 86400.0) <= 1.0:
-                    is_24h = True
-                    basis = "snapshot_24h"
-                    change_label = "24h变化"
-                    reference_available = True
-                    one_d_status = "ok"
-                    baseline_display = baseline_time
-                else:
-                    cross_period = True
-                    basis = "snapshot_cross_period_reference"
-                    change_label = "较上次可得快照"
-                    reference_available = True
-                    one_d_status = "cross_period_snapshot"
-                    baseline_display = baseline_time
-            else:
-                assert captured is not None
-                current_bj_date = to_beijing(captured).date()
-                expected_prev_date = previous_trading_day("GLOBAL", current_bj_date)
-                assert baseline_bj is not None
-                if baseline_bj.date() == expected_prev_date:
-                    delta = captured - baseline_time
-                    if delta <= timedelta(hours=24, minutes=45):
-                        is_24h = True
-                        basis = "snapshot_24h"
-                        change_label = "24h变化"
-                    else:
-                        adjacent_session = True
-                        basis = "snapshot_adjacent_session"
-                        change_label = "较上一交易日快照"
-                    reference_available = True
-                    one_d_status = "ok"
-                    baseline_display = baseline_time
-                else:
-                    cross_period = True
-                    basis = "snapshot_cross_period_reference"
-                    change_label = "较上次可得快照"
-                    reference_available = True
-                    one_d_status = "cross_period_snapshot"
-                    baseline_display = baseline_time
-        else:
-            # Compatibility for normal offline fixtures / legacy quotes that
-            # carry previous_price but no explicit baseline timestamp.
-            is_24h = True
-            basis = "snapshot_24h"
-            change_label = "24h变化"
-            reference_available = True
-            one_d_status = "ok"
-    else:
-        # Missing previous value must never fabricate a zero 1D change.
-        basis = "snapshot_unavailable"
-        change_label = "—"
-        reference_available = False
-        one_d_status = "insufficient_history"
-
-    series = _merged_snapshot_series(
-        quote, inst, report_date, histories=histories, obs=obs
-    )
-    # Cross-period / invalid baselines are reference-only: never mix that old
-    # point into comparable snapshot metrics (including 1D/WTD/etc).
-    if cross_period and baseline_bj is not None:
-        series = [(d, v) for d, v in series if d != baseline_bj.date()]
-    elif invalid_baseline and captured is not None:
-        fallback_prev_date = to_beijing(captured - timedelta(hours=24)).date()
-        series = [(d, v) for d, v in series if d != fallback_prev_date]
-
-    metrics = compute_instrument_metrics(
-        series, report_date, inst.price_type, instrument=inst
-    )
-    periods = metrics.setdefault("periods", {})
-    periods_container = periods.setdefault("periods", {})
-
-    baseline_iso = baseline_display.isoformat() if baseline_display is not None else None
-    baseline_bj_iso = (
-        to_beijing(baseline_display).isoformat() if baseline_display is not None else None
-    )
-
-    if (
-        prev is not None
-        and price is not None
-        and one_d_status == "ok"
-        and reference_change is not None
-    ):
-        base_date = (
-            baseline_bj.date().isoformat()
-            if baseline_bj is not None
-            else (
-                _snapshot_previous_date(quote, inst).isoformat()
-                if _snapshot_previous_date(quote, inst) is not None
-                else None
-            )
-        )
-        p1: dict[str, Any] = {
-            "available": True,
-            "status": "ok",
-            "value": price - prev,
-            "base_date": base_date,
-            "base_value": prev,
-            "change": price - prev,
-            "change_pct": reference_change,
-            "change_bp": None,
-            "unit": "%",
-            "basis": basis,
-            "source": "snapshot",
-            "change_label": change_label,
-            "cross_period": False,
-            "reference_change_pct": reference_change,
-        }
-        if baseline_iso is not None:
-            p1["baseline_time_utc"] = baseline_iso
-            p1["baseline_time_beijing"] = baseline_bj_iso
-        periods_container["1D"] = p1
-    else:
-        p1 = {
-            "available": False,
-            "status": one_d_status,
-            "value": None,
-            "base_date": None,
-            "base_value": None,
-            "change": None,
-            "change_pct": None,
-            "change_bp": None,
-            "unit": "%",
-            "basis": basis,
-            "source": "snapshot",
-            "change_label": change_label,
-            "cross_period": bool(cross_period),
-        }
-        if reference_available and reference_change is not None:
-            p1["reference_change_pct"] = reference_change
-        if baseline_iso is not None:
-            p1["reference_baseline_time_utc"] = baseline_iso
-            p1["reference_baseline_time_beijing"] = baseline_bj_iso
-        periods_container["1D"] = p1
-
-    quote_time = (
-        captured
-        if captured is not None
-        and price is not None
-        and not bool(meta.get("captured_at_inferred"))
-        else None
-    )
-    completed = _parse_dt(meta.get("completed_at_utc") or meta.get("completed_at"))
-    snapshot_change = {
-        "price": price,
-        "price_available": price is not None,
-        "change_pct": reference_change if reference_available else None,
-        "change_available": bool(reference_available and reference_change is not None),
-        "change_label": change_label,
-        "basis": basis,
-        "cross_period": bool(cross_period),
-        "invalid_baseline": bool(invalid_baseline),
-        "adjacent_session": bool(adjacent_session),
-        "is_24h": bool(is_24h),
-        "baseline_time_utc": baseline_iso,
-        "baseline_time_beijing": baseline_bj_iso,
-        "quote_time_utc": quote_time.isoformat() if quote_time is not None else None,
-        "quote_time_available": quote_time is not None,
-        "request_completed_utc": completed.isoformat() if completed is not None else None,
-        "target_snapshot_utc": meta.get("target_snapshot_utc") or meta.get("target_time_utc"),
-        "captured_at_inferred": bool(meta.get("captured_at_inferred")),
-        "status": str(quote.status),
-    }
-    metrics["snapshot_change"] = snapshot_change
-    periods["snapshot_change"] = snapshot_change
-
-    if price is not None:
-        periods["latest"] = price
-        periods["latest_date"] = (to_beijing(captured).date() if captured else report_date).isoformat()
-        periods["source"] = "snapshot"
-    if series:
-        periods["snapshot_history_points"] = len(series)
-    return metrics
 
 
 def _valid_meta_hl_pair(inst: Any, high: Any, low: Any) -> tuple[float, float] | None:
@@ -791,18 +422,6 @@ def _histories_from_payload(payload: dict[str, Any]) -> dict[str, list[tuple[dat
     return out
 
 
-def _quotes_from_payload(payload: dict[str, Any]) -> dict[str, QuoteSnapshot]:
-    out: dict[str, QuoteSnapshot] = {}
-    for k, v in (payload.get("quotes") or {}).items():
-        if _is_removed_mag7_id(k):
-            continue
-        try:
-            out[k] = QuoteSnapshot.from_dict(v)
-        except Exception:  # noqa: BLE001
-            continue
-    return out
-
-
 def _quality_excluded_ids(quality: DataQuality | None) -> set[str]:
     if quality is None:
         return set()
@@ -814,20 +433,12 @@ def _instrument_validity(
     obs: Observation | None,
     report_date: date,
     quality: DataQuality | None,
-    quotes: dict[str, QuoteSnapshot],
+    quotes: dict[str, Any] | None = None,
 ) -> tuple[str, Any] | None:
     if inst.id in _quality_excluded_ids(quality):
         return None
-    if _is_snapshot_instrument(inst):
-        quote = quotes.get(inst.id)
-        if not _quote_is_valid(quote, inst, report_date):
-            return None
-        if obs is not None:
-            if obs.status != DataStatus.OK:
-                return None
-            if obs.meta.get("excluded_reason"):
-                return None
-        return ("snapshot", quote)
+    if not _is_daily_close_obs(inst, obs):
+        return None
     expected = expected_session_date(inst, report_date)
     if obs is None or obs.value is None or not _finite_number(obs.value):
         return None
@@ -842,7 +453,7 @@ def _instrument_validity(
 def _usable_histories(
     histories: dict[str, list[tuple[date, float]]],
     observations: dict[str, Observation],
-    quotes: dict[str, QuoteSnapshot],
+    quotes: dict[str, Any] | None,
     report_date: date,
     quality: DataQuality | None,
 ) -> dict[str, list[tuple[date, float]]]:
@@ -851,30 +462,20 @@ def _usable_histories(
         if inst.computed:
             continue
         valid = _instrument_validity(
-            inst, observations.get(inst.id), report_date, quality, quotes
+            inst, observations.get(inst.id), report_date, quality
         )
         if valid is None:
             continue
-        kind, extra = valid
-        if kind == "snapshot":
-            out[inst.id] = _merged_snapshot_series(
-                extra,
-                inst,
-                report_date,
-                histories=histories,
-                obs=observations.get(inst.id),
-            )
-        else:
-            expected = extra
-            obs = observations.get(inst.id)
-            by_date = {
-                d: float(v)
-                for d, v in histories.get(inst.id, [])
-                if d <= expected and _finite_number(v)
-            }
-            if obs is not None and obs.value is not None and _finite_number(obs.value):
-                by_date[expected] = float(obs.value)
-            out[inst.id] = sorted(by_date.items())
+        _kind, expected = valid
+        obs = observations.get(inst.id)
+        by_date = {
+            d: float(v)
+            for d, v in histories.get(inst.id, [])
+            if d <= expected and _finite_number(v)
+        }
+        if obs is not None and obs.value is not None and _finite_number(obs.value):
+            by_date[expected] = float(obs.value)
+        out[inst.id] = sorted(by_date.items())
     return out
 
 
@@ -884,25 +485,15 @@ def compute_metrics_map(
     report_date: date,
     *,
     quality: DataQuality | None = None,
-    quotes: dict[str, QuoteSnapshot] | None = None,
+    quotes: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    quote_map = quotes or {}
     out: dict[str, dict[str, Any]] = {}
     legacy_no_obs = not observations
     for inst in INSTRUMENT_LIST:
         if inst.computed or inst.price_type == PriceType.STOCK_CLOSE:
             continue
         if legacy_no_obs:
-            if _is_snapshot_instrument(inst):
-                quote = quote_map.get(inst.id)
-                if _quote_is_valid(quote, inst, report_date):
-                    out[inst.id] = _snapshot_metrics(
-                        inst,
-                        quote,
-                        report_date,
-                        histories=histories,
-                        obs=observations.get(inst.id),
-                    )
+            if _requires_daily_close(inst):
                 continue
             expected = expected_session_date(inst, report_date)
             pts = sorted(
@@ -919,20 +510,10 @@ def compute_metrics_map(
             out[inst.id] = m
             continue
         obs = observations.get(inst.id)
-        valid = _instrument_validity(inst, obs, report_date, quality, quote_map)
+        valid = _instrument_validity(inst, obs, report_date, quality)
         if valid is None:
             continue
-        kind, extra = valid
-        if kind == "snapshot":
-            out[inst.id] = _snapshot_metrics(
-                inst,
-                extra,
-                report_date,
-                histories=histories,
-                obs=obs,
-            )
-            continue
-        expected = extra
+        _kind, expected = valid
         by_date = {
             d: float(v)
             for d, v in histories.get(inst.id, [])
@@ -1001,7 +582,7 @@ def compute_term_spreads(
     *,
     observations: dict[str, Observation] | None = None,
     quality: DataQuality | None = None,
-    quotes: dict[str, QuoteSnapshot] | None = None,
+    quotes: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     pairs = [
         ("美国 10Y-2Y", "us_y_10y", "us_y_2y"),
@@ -1191,8 +772,9 @@ def _associate_news(
 
 def _upcoming_holidays(report_date: date, days: int = 7) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for offset in range(1, days + 1):
-        d = report_date + timedelta(days=offset)
+    start = market_date_for_report(report_date)
+    for offset in range(days):
+        d = start + timedelta(days=offset)
         if d.weekday() >= 5:
             continue
         for market in ("CN", "HK", "US", "JP", "KR", "SG", "MY", "VN", "AU", "NZ", "UK", "EU"):
@@ -1446,7 +1028,7 @@ def _charts_data(
     *,
     observations: dict[str, Observation] | None = None,
     report_date: date | None = None,
-    quotes: dict[str, QuoteSnapshot] | None = None,
+    quotes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking = []
     for inst in INSTRUMENT_LIST:
@@ -1556,27 +1138,7 @@ def build_report_data(
 ) -> dict[str, Any]:
     observations = _obs_from_payload(payload)
     histories = _histories_from_payload(payload)
-    quotes = _quotes_from_payload(payload)
-    # Snapshot instruments use the Beijing snapshot date consistently; never
-    # expose the UTC previous-day date as the observation's trade date.
-    for inst in INSTRUMENT_LIST:
-        if inst.computed or not _is_snapshot_instrument(inst):
-            continue
-        obs = observations.get(inst.id)
-        quote = quotes.get(inst.id)
-        if obs is None or quote is None or quote.price is None:
-            continue
-        if quote.meta.get("captured_at_inferred"):
-            continue
-        captured = _ensure_utc(quote.captured_at_utc)
-        if captured is None:
-            continue
-        bj_date = to_beijing(captured).date()
-        obs.trade_date = bj_date
-        obs.local_trade_date = bj_date
-        obs.meta = {**obs.meta, "baseline_date": bj_date.isoformat()}
-        if obs.observation_time_utc is None:
-            obs.observation_time_utc = captured
+    quotes: dict[str, Any] = {}  # Never replay legacy intraday quotes.
     quality_raw = payload.get("quality") or {}
     quality = DataQuality.from_dict(quality_raw) if quality_raw else DataQuality(
         expected_count=0, fresh_count=0, comparable_count=0, coverage=0.0,
@@ -1626,7 +1188,7 @@ def build_report_data(
     )
 
     # News association: only events visible at the report's historical cutoff
-    # (min(actual collection, report_date 07:40 Beijing)) may be shown; late
+    # (min(actual collection, report_date 09:10 Beijing)) may be shown; late
     # historical reports generated on a later wall-clock day must not leak
     # later news/macro releases.
     report_freeze = _freeze_cutoff(report_date)
@@ -1642,7 +1204,7 @@ def build_report_data(
         t = _parse_dt(ev.get("event_time_utc") or ev.get("release_time_utc"))
         if t is None or t <= cutoff:
             macro.append(ev)
-    # Upcoming calendar is judged from the historical report's planned 08:00
+    # Upcoming calendar is judged from the historical report's planned 09:30
     # Beijing delivery perspective, not the real generation wall clock.  Events
     # still pending after planned delivery remain listed, with future actual
     # values masked (fetched later on another day must not leak backwards).
@@ -1704,36 +1266,26 @@ def build_report_data(
             }
         )
 
-    # Snapshot instruments (FX / gold / silver / BTC) must never mix daily or
-    # future bars into their returned series; stale/conflict reference data for
-    # other instruments remains in histories/observations but metrics/charts/
-    # spreads only use usable_histories.
+    # FX / spot / BTC use ordinary daily closes like other daily instruments;
+    # legacy quote-era points without the daily_close marker are not daily bars.
     report_histories: dict[str, list[tuple[date, float]]] = {}
     for inst in INSTRUMENT_LIST:
         if inst.computed:
             continue
-        if _is_snapshot_instrument(inst):
-            quote = quotes.get(inst.id)
-            if _quote_is_valid(quote, inst, report_date):
-                report_histories[inst.id] = _merged_snapshot_series(
-                    quote,
-                    inst,
-                    report_date,
-                    histories=histories,
-                    obs=observations.get(inst.id),
-                )
-            else:
-                report_histories[inst.id] = []
-        else:
-            expected = expected_session_date(inst, report_date)
-            report_histories[inst.id] = [
-                (d, float(v))
-                for d, v in histories.get(inst.id, [])
-                if d <= expected and _finite_number(v)
-            ]
+        obs = observations.get(inst.id)
+        if _requires_daily_close(inst) and not _is_daily_close_obs(inst, obs):
+            report_histories[inst.id] = []
+            continue
+        expected = expected_session_date(inst, report_date)
+        report_histories[inst.id] = [
+            (d, float(v))
+            for d, v in histories.get(inst.id, [])
+            if d <= expected and _finite_number(v)
+        ]
 
     return {
         "report_date": report_date.isoformat(),
+        "market_date": market_date_for_report(report_date).isoformat(),
         "generated_at_utc": now_utc.isoformat(),
         "version": version or 1,
         "is_backfill": is_backfill,

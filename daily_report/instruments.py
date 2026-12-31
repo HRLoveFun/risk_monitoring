@@ -180,7 +180,7 @@ _fx = [
     ("usdsgd", "美元/新加坡元", "USDSGD=X", "SGD", False),
 ]
 for _id, _name, _symbol, _ccy, _p0 in _fx:
-    _add(_id, _name, AssetClass.FX, "fx_major", "GLOBAL", _symbol, PriceType.FX, "报价", "GLOBAL", currency=_ccy, is_p0=_p0, is_core=_p0, display_precision=1)
+    _add(_id, _name, AssetClass.FX, "fx_major", "GLOBAL", _symbol, PriceType.FX, "报价", "FX", currency=_ccy, is_p0=_p0, is_core=_p0, display_precision=1)
 
 # ---------------------------------------------------------------------------
 # Commodities & BTC
@@ -199,26 +199,32 @@ _commodities = [
 ]
 for _id, _name, _symbol, _ptype, _unit, _fb, _p0, _core in _commodities:
     if _id in ("wti", "brent"):
-        _notes = "期货行情仅按上一交易日，不纳入07:30快照"
+        _notes = "期货行情仅按上一交易日"
     elif _id in ("gold_spot", "silver_spot"):
         _notes = "现货报价，不得退回GC=F/SI=F期货代理"
     else:
         _notes = ""
-    _add(_id, _name, AssetClass.CRYPTO if _id == "btc" else AssetClass.COMMODITY, "crypto" if _id == "btc" else "commodity", "GLOBAL", _symbol, _ptype, _unit, "GLOBAL", fallback_symbols=(_fb,) if _fb else (), is_p0=_p0, is_core=_core, currency="USD", notes=_notes, display_precision=1)
+    _add(_id, _name, AssetClass.CRYPTO if _id == "btc" else AssetClass.COMMODITY, "crypto" if _id == "btc" else "commodity", "GLOBAL", _symbol, _ptype, _unit, "FX" if _ptype == PriceType.SPOT else "GLOBAL", fallback_symbols=(_fb,) if _fb else (), is_p0=_p0, is_core=_core, currency="USD", notes=_notes, display_precision=1)
 
 # ---------------------------------------------------------------------------
 # Volatility
 # ---------------------------------------------------------------------------
-for _id, _name, _symbol, _p0 in [
-    ("vix", "VIX波动率指数", "^VIX", True),
-    ("vix9d", "VIX9D", "^VIX9D", False),
-    ("vix3m", "VIX3M", "^VIX3M", False),
-    ("vxn", "纳斯达克100波动率VXN", "^VXN", False),
-    ("move", "MOVE债券波动率指数", "^MOVE", True),
-    ("gvz", "黄金波动率GVZ", "^GVZ", False),
-    ("ovx", "原油波动率OVX", "^OVX", False),
-]:
-    _add(_id, _name, AssetClass.VOLATILITY, "volatility", "US", _symbol, PriceType.VOL_INDEX, "点", "US", is_p0=_p0, is_core=_p0)
+_add("vix", "VIX波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^VIX", PriceType.VOL_INDEX, "点", "US", is_p0=True, is_core=True)
+_add("vix9d", "VIX9D", AssetClass.VOLATILITY, "volatility", "US", "^VIX9D", PriceType.VOL_INDEX, "点", "US")
+_add("vix3m", "VIX3M", AssetClass.VOLATILITY, "volatility", "US", "^VIX3M", PriceType.VOL_INDEX, "点", "US")
+_add("vix6m", "VIX6M波动率", AssetClass.VOLATILITY, "volatility", "US", "^VIX6M", PriceType.VOL_INDEX, "点", "US")
+_add("vvix", "VVIX波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^VVIX", PriceType.VOL_INDEX, "点", "US")
+_add("skew", "SKEW偏度指数", AssetClass.VOLATILITY, "volatility", "US", "^SKEW", PriceType.VOL_INDEX, "点", "US")
+_add("vxn", "纳斯达克100波动率VXN", AssetClass.VOLATILITY, "volatility", "US", "^VXN", PriceType.VOL_INDEX, "点", "US")
+_add("vxo", "标普100波动率VXO", AssetClass.VOLATILITY, "volatility", "US", "^VXO", PriceType.VOL_INDEX, "点", "US", computed=True, notes="2021 年已停发")
+_add("vxd", "VXD道指波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^VXD", PriceType.VOL_INDEX, "点", "US")
+_add("vxv", "标普500三个月波动率VXV", AssetClass.VOLATILITY, "volatility", "US", "^VXV", PriceType.VOL_INDEX, "点", "US", computed=True, notes="旧代码，现为 ^VIX3M")
+_add("shortvol", "SHORTVOL反向VIX期货指数", AssetClass.VOLATILITY, "volatility", "US", "^SHORTVOL", PriceType.VOL_INDEX, "点", "US", notes="Cboe SHORTVOL：反向VIX期货指数")
+_add("vin", "VIN近月SPX期权波动率", AssetClass.VOLATILITY, "volatility", "US", "^VIN", PriceType.VOL_INDEX, "点", "US", notes="Cboe VIN：近月SPX期权波动率")
+_add("v2tx", "VSTOXX欧洲波动率指数", AssetClass.VOLATILITY, "volatility", "EU", "^V2TX", PriceType.VOL_INDEX, "点", "EUREX", notes="STOXX VSTOXX（ISIN DE000A0C3QF1）；缺口回退STOXX官网V2TX")
+_add("gvz", "黄金波动率GVZ", AssetClass.VOLATILITY, "volatility", "US", "^GVZ", PriceType.VOL_INDEX, "点", "US")
+_add("ovx", "原油波动率OVX", AssetClass.VOLATILITY, "volatility", "US", "^OVX", PriceType.VOL_INDEX, "点", "US")
+_add("move", "MOVE债券波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^MOVE", PriceType.VOL_INDEX, "点", "US", is_p0=True, is_core=True)
 
 # ---------------------------------------------------------------------------
 # Futures contract families (actual contracts / continuous)
@@ -256,12 +262,15 @@ CFTC_MARKETS: list[dict[str, str]] = [
     {"id": "cftc_jpy", "name_zh": "日元(TFF)", "report_type": "tff", "match": "JAPANESE YEN", "code": "097741"},
 ]
 
-# 07:30 Beijing snapshot universe (FX / spot / BTC)
-SNAPSHOT_INSTRUMENTS: tuple[str, ...] = (
+# Daily-close universe (FX / spot / BTC) — collected via history, not snapshots.
+DAILY_CLOSE_IDS: tuple[str, ...] = (
     "dxy", "eurusd", "usdjpy", "gbpusd", "usdchf", "audusd", "nzdusd", "usdcad",
     "usdnok", "usdsek", "usdcny", "usdcnh", "usdkrw", "usdsgd",
     "gold_spot", "silver_spot", "btc",
 )
+
+# Kept empty for compatibility with callers that still reference the old name.
+SNAPSHOT_INSTRUMENTS: tuple[str, ...] = ()
 
 INSTRUMENTS: dict[str, Instrument] = {i.id: i for i in _INSTRUMENTS}
 INSTRUMENT_LIST: tuple[Instrument, ...] = tuple(_INSTRUMENTS)

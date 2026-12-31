@@ -19,14 +19,13 @@ import re
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from daily_report.calendar import previous_trading_day, schedule_times_utc, to_beijing
-from daily_report.instruments import INSTRUMENTS
-from daily_report.models import AssetClass, DataStatus, PriceType
+from daily_report.instruments import DAILY_CLOSE_IDS, INSTRUMENTS
+from daily_report.models import DataStatus, PriceType
 
 logger = logging.getLogger("daily_report")
 
@@ -39,22 +38,12 @@ _SENSITIVE_KEY_TOKENS = (
     "summary", "title", "news", "article", "headline", "url", "uri",
     "message", "content", "raw",
 )
-_SAFE_QUOTE_META_KEYS = {
-    "previous_quote_time_utc", "previous_captured_at_utc", "baseline_time_utc",
-    "previous_quote_date_beijing", "baseline_date", "snapshot_basis",
-    "quote_time_utc", "observed_at_utc", "available_at_utc", "target_snapshot_utc",
-    "target_time_utc", "completed_at_utc", "captured_at_inferred",
-    "excluded_reason", "late_arrival", "request_late", "data_interval_seconds",
-    "snapshot_integrity",
-}
 
 
 class ArchiveError(RuntimeError):
     pass
 
 
-SNAPSHOT_WINDOW_BEFORE = timedelta(minutes=45)
-SNAPSHOT_WINDOW_AFTER = timedelta(seconds=60)
 S3_LIST_MAX_PAGES = 50
 SAFE_S3_ERROR_CODES = frozenset({
     "AccessDenied", "AuthorizationHeaderMalformed", "BadDigest", "BucketAlreadyExists",
@@ -65,11 +54,6 @@ SAFE_S3_ERROR_CODES = frozenset({
     "ServiceUnavailable", "SignatureDoesNotMatch", "SlowDown", "Throttling",
     "TooManyRequests", "Unauthorized", "412", "404",
 })
-
-
-def _in_snapshot_window(ts: datetime, target: datetime) -> bool:
-    """Registry real window: target 07:30 Beijing -45min .. +60s."""
-    return target - SNAPSHOT_WINDOW_BEFORE <= ts <= target + SNAPSHOT_WINDOW_AFTER
 
 
 class ArchiveIntegrityError(ArchiveError):
@@ -269,24 +253,6 @@ def _valid_price(value: Any, price_type: Any = None) -> bool:
     return f > 0
 
 
-def _parse_dt(value: Any) -> datetime | None:
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        dt = value
-    else:
-        s = str(value).strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(s)
-        except ValueError:
-            return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
 def _parse_date(value: Any) -> date | None:
     if not value:
         return None
@@ -294,6 +260,16 @@ def _parse_date(value: Any) -> date | None:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+def _parse_strict_date(value: Any) -> date | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
 
 
 def _iso(value: Any) -> str | None:
@@ -351,21 +327,6 @@ def _sanitize(value: Any, depth: int = 0) -> Any:
     return _safe_str(value, 80)
 
 
-def _safe_quote_meta(meta: Any) -> dict[str, Any]:
-    if not isinstance(meta, dict):
-        return {}
-    out: dict[str, Any] = {}
-    for key in _SAFE_QUOTE_META_KEYS:
-        if key not in meta:
-            continue
-        val = meta.get(key)
-        if isinstance(val, (bool, int)) or (isinstance(val, float) and math.isfinite(val)):
-            out[key] = val
-        elif isinstance(val, str):
-            out[key] = _safe_str(val, 80)
-    return out
-
-
 def build_raw_snapshot(
     bundle: Any,
     report_date: date,
@@ -385,6 +346,7 @@ def build_raw_snapshot(
         price_type = str(getattr(obs, "price_type", ""))
         if not _valid_price(value, price_type):
             continue
+        meta = getattr(obs, "meta", None)
         observations[str(inst_id)] = {
             "instrument_id": str(inst_id),
             "trade_date": d.isoformat(),
@@ -396,30 +358,7 @@ def build_raw_snapshot(
             "timezone": _safe_str(getattr(obs, "timezone", ""), 40),
             "observation_time_utc": _iso(getattr(obs, "observation_time_utc", None)),
             "fetched_at_utc": _iso(getattr(obs, "fetched_at_utc", None)),
-        }
-
-    quotes: dict[str, Any] = {}
-    for inst_id, quote in (getattr(bundle, "quotes", {}) or {}).items():
-        if str(getattr(quote, "status", "")) != DataStatus.OK.value:
-            continue
-        price = getattr(quote, "price", None)
-        captured = _parse_dt(getattr(quote, "captured_at_utc", None))
-        if captured is None or not _valid_price(price, getattr(quote, "price_type", None)):
-            continue
-        prev = getattr(quote, "previous_price", None)
-        prev_val = float(prev) if _finite(prev) and float(prev) > 0 else None
-        chg = getattr(quote, "change_24h_pct", None)
-        chg_val = float(chg) if _finite(chg) else None
-        quotes[str(inst_id)] = {
-            "instrument_id": str(inst_id),
-            "captured_at_utc": captured.isoformat(),
-            "price": float(price),
-            "previous_price": prev_val,
-            "change_24h_pct": chg_val,
-            "source": _safe_str(getattr(quote, "source", ""), 80),
-            "status": DataStatus.OK.value,
-            "price_type": _safe_str(getattr(quote, "price_type", ""), 40),
-            "meta": _safe_quote_meta(getattr(quote, "meta", {}) or {}),
+            "daily_close": isinstance(meta, dict) and meta.get("daily_close") is True,
         }
 
     raw = {
@@ -429,7 +368,7 @@ def build_raw_snapshot(
         "actual_collection_time_utc": _iso(actual_collection_time),
         "is_late_catchup": bool(is_late_catchup),
         "observations": observations,
-        "quotes": quotes,
+        "quotes": {},  # Retain v1 shape without storing intraday data.
         "futures": _sanitize(getattr(bundle, "futures", {}) or {}),
         "cftc": _sanitize(getattr(bundle, "cftc", []) or []),
         "source_status": _sanitize(
@@ -814,7 +753,7 @@ class RawSnapshotArchive:
         if archive_day >= cutoff_report_date:
             return
         if bool(data.get("is_late_catchup")):
-            return  # not same-basis 07:30 history
+            return  # only restore on-time archives
         if data.get("report_date") != archive_day.isoformat():
             return
 
@@ -836,85 +775,33 @@ class RawSnapshotArchive:
             bucket[day] = float(value)
             return True
 
+        daily_close_ids = set(DAILY_CLOSE_IDS)
         for inst_id, raw in (data.get("observations") or {}).items():
             if not isinstance(raw, dict):
                 continue
             inst = INSTRUMENTS.get(str(inst_id))
-            if inst is None or inst.computed or self._is_snapshot_inst(inst):
+            if inst is None or inst.computed:
                 continue
+            is_daily_close = str(inst_id) in daily_close_ids
+            if is_daily_close:
+                if raw.get("daily_close") is not True:
+                    continue
             if raw.get("status") != DataStatus.OK.value:
                 continue
             if str(raw.get("price_type")) != str(inst.price_type) or str(raw.get("unit")) != str(inst.unit):
                 continue
             value = raw.get("value")
-            day = _parse_date(raw.get("trade_date"))
+            day = (
+                _parse_strict_date(raw.get("trade_date"))
+                if is_daily_close
+                else _parse_date(raw.get("trade_date"))
+            )
             if day is None or not _valid_price(value, inst.price_type):
                 continue
             if day >= archive_day:
                 continue
             add(str(inst_id), day, float(value))
 
-        for inst_id, raw in (data.get("quotes") or {}).items():
-            if not isinstance(raw, dict):
-                continue
-            inst = INSTRUMENTS.get(str(inst_id))
-            if inst is None or inst.computed or not self._is_snapshot_inst(inst):
-                continue
-            if raw.get("status") != DataStatus.OK.value:
-                continue
-            if str(raw.get("price_type")) != str(inst.price_type):
-                continue
-            price = raw.get("price")
-            if not _valid_price(price, inst.price_type):
-                continue
-            captured = _parse_dt(raw.get("captured_at_utc"))
-            if captured is None:
-                continue
-            meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
-            if meta.get("captured_at_inferred"):
-                continue  # inferred timestamps are forbidden
-            captured_bj = to_beijing(captured)
-            snapshot_day = captured_bj.date()
-            if snapshot_day != archive_day:
-                continue
-            target_snapshot = schedule_times_utc(archive_day)["snapshot"]
-            if not _in_snapshot_window(captured, target_snapshot):
-                continue
-            add(str(inst_id), snapshot_day, float(price))
-
-            prev_price = raw.get("previous_price")
-            prev_time = _parse_dt(
-                meta.get("previous_quote_time_utc")
-                or meta.get("previous_captured_at_utc")
-                or meta.get("baseline_time_utc")
-            )
-            if prev_time is None or not _valid_price(prev_price, inst.price_type):
-                continue
-            if prev_time >= captured:
-                continue
-            inst_is_crypto = inst.asset_class == AssetClass.CRYPTO or inst.price_type == PriceType.CRYPTO
-            if inst_is_crypto:
-                prev_target = target_snapshot - timedelta(hours=24)
-                if not _in_snapshot_window(prev_time, prev_target):
-                    continue
-                if abs((captured - prev_time).total_seconds() - 86400.0) > 1.0:
-                    continue
-            else:
-                expected_prev_day = previous_trading_day("GLOBAL", snapshot_day)
-                prev_target = schedule_times_utc(expected_prev_day)["snapshot"]
-                if not _in_snapshot_window(prev_time, prev_target):
-                    continue
-            prev_day = to_beijing(prev_time).date()
-            if prev_day >= cutoff_report_date or prev_day >= snapshot_day:
-                continue
-            add(str(inst_id), prev_day, float(prev_price))
-
-    @staticmethod
-    def _is_snapshot_inst(inst: Any) -> bool:
-        return (
-            inst.asset_class in (AssetClass.FX,)
-            or inst.price_type in (PriceType.FX, PriceType.SPOT, PriceType.CRYPTO)
-        )
 
 
 def _safe_error(exc: BaseException) -> str:

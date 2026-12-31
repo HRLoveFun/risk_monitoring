@@ -31,7 +31,7 @@ from daily_report.calendar import schedule_times_utc
 from daily_report.cloud_state import CloudStateConflict, CloudStateError, CloudStateStore
 from daily_report.config import Settings, redact_sensitive, send_guard
 from daily_report.fetchers.http import HttpClient
-from daily_report.instruments import INSTRUMENTS, INSTRUMENT_LIST
+from daily_report.instruments import DAILY_CLOSE_IDS, INSTRUMENTS, INSTRUMENT_LIST
 from daily_report.models import DataQuality, DataStatus, ReportStatus
 from daily_report.notifier import AmbiguousSendError, send_alert, send_email
 from daily_report.quality import evaluate_quality
@@ -134,14 +134,24 @@ def _merge_histories(
     restored = _clean_archive_histories(restored, report_date)
     merged: dict[str, list[tuple[date, float]]] = {}
     all_ids = {i.id for i in INSTRUMENT_LIST if not i.computed} | set(bundle.histories)
+    daily_close_ids = set(DAILY_CLOSE_IDS)
     for inst_id in all_ids:
         obs = bundle.observations.get(inst_id)
         if obs is None or obs.status != DataStatus.OK or obs.value is None:
             merged[inst_id] = []
             continue
-        by_date: dict[date, float] = dict(restored.get(inst_id) or {})
-        existing = storage.get_history(inst_id, end_date=report_date)
-        by_date.update({d: v for d, v in existing})
+        if str(inst_id) in daily_close_ids:
+            meta = getattr(obs, "meta", None)
+            if not isinstance(meta, dict) or meta.get("daily_close") is not True:
+                merged[inst_id] = []
+                continue
+            # Only newly qualified daily-close archive and freshly fetched
+            # daily histories; never mix legacy SQLite intraday minute rows.
+            by_date: dict[date, float] = dict(restored.get(inst_id) or {})
+        else:
+            by_date = dict(restored.get(inst_id) or {})
+            existing = storage.get_history(inst_id, end_date=report_date)
+            by_date.update({d: v for d, v in existing})
         for d, v in bundle.histories.get(inst_id, []):
             if d <= report_date and v is not None and math.isfinite(float(v)):
                 by_date[d] = float(v)
@@ -260,7 +270,7 @@ def _build_payload(
     if is_late_catchup:
         fetch_meta["late_cutoff_utc"] = cutoff.isoformat()
         fetch_meta["late_excluded_events"] = excluded_late_events
-        fetch_meta["snapshot_integrity"] = "late_catchup_actual_time_not_0730"
+        fetch_meta["snapshot_integrity"] = "late_catchup_actual_time_not_0900"
 
     payload = {
         "report_date": report_date.isoformat(),
@@ -269,7 +279,7 @@ def _build_payload(
         "frozen_at_utc": frozen_at.isoformat() if frozen_at else None,
         "is_late_catchup": bool(is_late_catchup),
         "snapshot_integrity": (
-            "late_catchup_actual_time_not_0730" if is_late_catchup else "on_time_0730_window"
+            "late_catchup_actual_time_not_0900" if is_late_catchup else "on_time_0900_window"
         ),
         "observations": observations,
         "histories": {
@@ -307,9 +317,9 @@ def collect_snapshot(
 ) -> dict[str, Any]:
     """Collect and persist a snapshot; never overwrite a frozen snapshot.
 
-    Strict window: no collection before 07:30 Beijing; 07:40 is the freeze
+    Strict window: no collection before 09:00 Beijing; 09:10 is the freeze
     cutoff.  Late catch-up runs record the actual collection time and never
-    backdate it to 07:30/07:40.
+    backdate it to 09:00/09:10.
     """
     existing = storage.get_snapshot(report_date)
     times = schedule_times_utc(report_date)
@@ -322,12 +332,12 @@ def collect_snapshot(
         if now_utc >= freeze_time:
             logger.info("报告日 %s 已过冻结时点，冻结已有快照(不覆盖)", report_date)
             return storage.freeze_snapshot(report_date, freeze_time) or existing
-        # First collection inside the 07:30-07:40 window is the snapshot;
+        # First collection inside the 09:00-09:10 window is the snapshot;
         # keep it stable rather than refetching later prices before freeze.
         return existing
 
     if now_utc < snapshot_time:
-        raise RuntimeError("未到07:30(北京时间)快照窗口，拒绝提前采集")
+        raise RuntimeError("未到09:00(北京时间)快照窗口，拒绝提前采集")
     _require_no_live_network(settings, fixture_dir, http_client)
 
     is_late = now_utc > freeze_time
@@ -366,12 +376,17 @@ def collect_snapshot(
         if inst is None or inst.computed or not pts:
             continue
         try:
-            existing_dates = {
-                d for d, _v in storage.get_history(inst_id, end_date=report_date)
-            }
-            new_pts = [
-                (d, v) for d, v in pts if d < report_date and d not in existing_dates
-            ]
+            if inst_id in DAILY_CLOSE_IDS:
+                # Do not consult unproven legacy SQLite intraday rows for the
+                # daily-close universe; write validated archive daily points.
+                new_pts = [(d, v) for d, v in pts if d < report_date]
+            else:
+                existing_dates = {
+                    d for d, _v in storage.get_history(inst_id, end_date=report_date)
+                }
+                new_pts = [
+                    (d, v) for d, v in pts if d < report_date and d not in existing_dates
+                ]
             if new_pts:
                 storage.upsert_history_series(
                     inst_id,
@@ -410,8 +425,8 @@ def collect_snapshot(
         overwrite_unfrozen=True,
     )
     if now_utc >= freeze_time:
-        # On-time runs freeze at the 07:40 cutoff; late catch-up must use its
-        # actual run time, never a backdated 07:40 timestamp.
+        # On-time runs freeze at the 09:10 cutoff; late catch-up must use its
+        # actual run time, never a backdated 09:10 timestamp.
         frozen_at = now_utc if is_late else freeze_time
         saved = storage.freeze_snapshot(report_date, frozen_at) or saved
     # Archive only after the formal snapshot completed; immutable one file per
@@ -778,14 +793,14 @@ def deliver_report(
                 use_yfinance=use_yfinance,
             )
 
-        # Strict 08:00 Beijing delivery gate: no outbound mail before 08:00.
+        # Strict 09:30 Beijing delivery gate: no outbound mail before 09:30.
         if send_requested and now_utc < times["deliver"]:
             return Outcome(
                 mode="deliver",
                 report_date=report_date.isoformat(),
                 status="too_early",
                 send_denied=True,
-                message="未到08:00(北京时间)交付时点，禁止对外发送；未写版本/未发送",
+                message="未到09:30(北京时间)交付时点，禁止对外发送；未写版本/未发送",
             )
 
         # Dedupe BEFORE any render/write when a real send would be allowed.
@@ -880,7 +895,7 @@ def deliver_report(
                     report_date=report_date.isoformat(),
                     status="waiting",
                     waiting=True,
-                    message="未到07:30(北京时间)快照窗口，未采集/未发送",
+                    message="未到09:00(北京时间)快照窗口，未采集/未发送",
                 )
             snap = collect_snapshot(
                 settings,
@@ -892,7 +907,7 @@ def deliver_report(
                 use_yfinance=use_yfinance,
             )
         elif not snap.get("frozen_at_utc") and now_utc >= times["freeze"]:
-            # Freeze the on-time snapshot at the 07:40 cutoff; never refetch.
+            # Freeze the on-time snapshot at the 09:10 cutoff; never refetch.
             snap = storage.freeze_snapshot(report_date, times["freeze"]) or snap
 
         payload = dict(snap.get("payload") or {})
@@ -1121,7 +1136,7 @@ def deliver_report(
             flags.append("【降级】")
         if snap.get("is_late_catchup"):
             flags.append("【迟启动补运行】")
-        subject = f"{''.join(flags)}{report_date.isoformat()} 每日全球市场风险速览 v{version}"
+        subject = f"{''.join(flags)}市场日期 {data['market_date']} 每日全球市场风险速览 v{version}"
         try:
             mid = send_email(
                 settings,
@@ -1351,24 +1366,24 @@ def run_auto(
     use_yfinance: bool | None = None,
     state_store: CloudStateStore | None = None,
 ) -> Outcome:
-    """Scheduled path: 07:30 snapshot, 07:40 freeze, 08:00 delivery."""
+    """Scheduled path: 09:00 snapshot, 09:10 freeze, 09:30 delivery."""
     settings.ensure_dirs()
     times = schedule_times_utc(report_date)
     current = now_utc
     if current < times["snapshot"]:
         wait_seconds = (times["snapshot"] - current).total_seconds()
         if wait and wait_seconds <= settings.wait_max_seconds:
-            logger.info("提前触发，等待 %.1f 秒至07:30快照窗口", wait_seconds)
+            logger.info("提前触发，等待 %.1f 秒至09:00快照窗口", wait_seconds)
             sleep(wait_seconds)
             current = times["snapshot"]
         else:
-            logger.info("尚未到07:30快照窗口，本次不采集(可稍后触发)")
+            logger.info("尚未到09:00快照窗口，本次不采集(可稍后触发)")
             return Outcome(
                 mode="auto",
                 report_date=report_date.isoformat(),
                 status="waiting",
                 waiting=True,
-                message="未到07:30快照窗口，等待后续触发",
+                message="未到09:00快照窗口，等待后续触发",
             )
     if current < times["freeze"]:
         collect_snapshot(
@@ -1384,7 +1399,7 @@ def run_auto(
             mode="auto",
             report_date=report_date.isoformat(),
             status="collected",
-            message="07:30快照已采集，待07:40冻结/08:00交付",
+            message="09:00快照已采集，待09:10冻结/09:30交付",
         )
     if current < times["deliver"]:
         snap = storage.get_snapshot(report_date)
@@ -1404,7 +1419,7 @@ def run_auto(
             mode="auto",
             report_date=report_date.isoformat(),
             status="frozen",
-            message="快照已冻结，待08:00交付",
+            message="快照已冻结，待09:30交付",
         )
     return deliver_report(
         settings,
@@ -1440,9 +1455,9 @@ def run_morning(
 ) -> Outcome:
     """Single-runner morning orchestration for cloud Actions.
 
-    Waits for 07:30 Beijing snapshot, freezes at 07:40, and delivers at 08:00
+    Waits for 09:00 Beijing snapshot, freezes at 09:10, and delivers at 09:30
     in the same process/runner.  Late starts record actual times and never
-    backdate the snapshot.  If started too early to reach 07:30 within the
+    backdate the snapshot.  If started too early to reach 09:00 within the
     wait budget, returns waiting without collecting or sending.
     """
     settings.ensure_dirs()
@@ -1453,7 +1468,7 @@ def run_morning(
         if max_wait_seconds is None
         else float(max_wait_seconds)
     )
-    # Allow the full 07:30 -> 08:00 window by default for morning mode.
+    # Allow the full 08:50 -> 09:30 window by default for morning mode.
     if max_wait_seconds is None:
         budget = max(budget, 45 * 60.0)
     current = now_utc
@@ -1471,7 +1486,7 @@ def run_morning(
         current = max(current, now_fn(), target)
         return True
 
-    # Stage 1: 07:30 snapshot window.
+    # Stage 1: 09:00 snapshot window.
     if current < times["snapshot"]:
         if not _wait_until(times["snapshot"]):
             return Outcome(
@@ -1479,7 +1494,7 @@ def run_morning(
                 report_date=report_date.isoformat(),
                 status="waiting",
                 waiting=True,
-                message="距07:30快照窗口超出等待上限，本次不采集/不发送",
+                message="距09:00快照窗口超出等待上限，本次不采集/不发送",
             )
     snap = storage.get_snapshot(report_date)
     if snap is None:
@@ -1493,7 +1508,7 @@ def run_morning(
             use_yfinance=use_yfinance,
         )
 
-    # Stage 2: 07:40 freeze cutoff.
+    # Stage 2: 09:10 freeze cutoff.
     current = max(current, now_fn())
     if current < times["freeze"]:
         _wait_until(times["freeze"])
@@ -1512,7 +1527,7 @@ def run_morning(
     elif not snap.get("frozen_at_utc"):
         storage.freeze_snapshot(report_date, times["freeze"])
 
-    # Stage 3: 08:00 delivery.
+    # Stage 3: 09:30 delivery.
     current = max(current, now_fn())
     if current < times["deliver"]:
         _wait_until(times["deliver"])

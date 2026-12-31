@@ -910,15 +910,15 @@ def _basis_result(
     if verified_in is False:
         return _result("spot_not_verified", "现货未标记为已核实", spot_date)
     if snapshot_in:
-        return _result("snapshot_forbidden", "禁止使用07:30快照作为前日基差", spot_date)
+        return _result("snapshot_forbidden", "非日线报价不能用于前日基差", spot_date)
     source_text = str(source_in or "").lower()
     if "snapshot" in source_text or "07:30" in source_text or "07：30" in source_text:
-        return _result("snapshot_forbidden", "禁止使用07:30快照作为前日基差", spot_date)
+        return _result("snapshot_forbidden", "非日线报价不能用于前日基差", spot_date)
     captured_dt = _parse_datetime_value(captured_in)
     if captured_dt is not None:
         beijing_dt = to_beijing(captured_dt)
         if beijing_dt.hour == 7 and beijing_dt.minute == 30:
-            return _result("snapshot_forbidden", "禁止使用07:30快照作为前日基差", spot_date)
+            return _result("snapshot_forbidden", "非日线报价不能用于前日基差", spot_date)
 
     if m1 is None:
         return _result("no_futures_contract", "无有效近月合约，无法计算基差", spot_date)
@@ -1145,6 +1145,6 @@ def compute_futures_summary(
         "notes": (
             "未知月份仅作参考，不纳入连续序列与价差，不生成精确回报；"
             "M1近月与主力分开；同月/同日/同类型/同品种才计算跨期；"
-            "基差仅在核实真实现货且日期/单位/币种匹配时输出，07:30快照不用于前日基差"
+            "基差仅在核实真实现货且日期/单位/币种匹配时输出，仅使用同日现货日线"
         ),
     }

@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from daily_report.calendar import is_trading_day, previous_trading_day
+from daily_report.calendar import is_trading_day, previous_trading_day, schedule_times_utc
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult
 
@@ -97,15 +97,19 @@ def release_time_utc(obs_date: date) -> datetime:
     return datetime.combine(pub_day, time(12, 0), tzinfo=LONDON).astimezone(UTC)
 
 
+def _visible_cutoff(as_of: date, now_utc: datetime | None) -> datetime:
+    # Restrict backfills to the planned morning window.
+    cutoff = schedule_times_utc(as_of + timedelta(days=1))["freeze"]
+    if now_utc is None:
+        return cutoff
+    now = now_utc if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)
+    return min(cutoff, now.astimezone(UTC))
+
+
 def _visible_bars(
     bars: list[tuple[date, float]], as_of: date, now_utc: datetime | None
 ) -> list[tuple[date, float]]:
-    # Snapshot/freeze visibility is anchored to the original report session,
-    # not to a later backfill wall clock.
-    cutoff = datetime.combine(as_of + timedelta(days=1), time(0, 0), tzinfo=UTC)
-    if now_utc is not None:
-        n = now_utc if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)
-        cutoff = min(cutoff, n.astimezone(UTC))
+    cutoff = _visible_cutoff(as_of, now_utc)
     return [
         (d, v) for d, v in bars
         if d <= as_of and release_time_utc(d) <= cutoff
@@ -437,10 +441,7 @@ class BoeFetcher:
                     out = FetchResult(bars=[], source="boe_iadb", status="not_available", error="no_published_observation_at_cutoff")
                     cache[key] = out
                     return out
-                cutoff = min(
-                    datetime.combine(as_of + timedelta(days=1), time(0, 0), tzinfo=UTC),
-                    now_utc.astimezone(UTC) if now_utc is not None else datetime.combine(as_of + timedelta(days=1), time(0, 0), tzinfo=UTC),
-                )
+                cutoff = _visible_cutoff(as_of, now_utc)
                 meta = {
                     "source": "boe_iadb",
                     "series": IADB_CODE,
@@ -541,10 +542,7 @@ class BoeFetcher:
         bars = series.get(tenor, [])
         if not bars:
             return FetchResult(bars=[], source="boe_ois", status="not_available", error=str(meta_or_err))
-        cutoff = min(
-            datetime.combine(as_of + timedelta(days=1), time(0, 0), tzinfo=UTC),
-            now_utc.astimezone(UTC) if now_utc is not None else datetime.combine(as_of + timedelta(days=1), time(0, 0), tzinfo=UTC),
-        )
+        cutoff = _visible_cutoff(as_of, now_utc)
         return FetchResult(
             bars=bars,
             source="boe_ois_spot",

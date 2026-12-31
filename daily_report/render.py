@@ -7,10 +7,10 @@ from __future__ import annotations
 import html
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from daily_report.calendar import to_beijing
+from daily_report.calendar import market_date_for_report, to_beijing
 from daily_report.fetchers.news import (
     EVENT_CATEGORIES,
     classify_event_category,
@@ -397,6 +397,25 @@ def _safe_link(url: Any, label: Any) -> str:
     return text
 
 
+def _market_date_value(data: dict[str, Any]) -> str:
+    raw = data.get("report_date")
+    if isinstance(raw, datetime):
+        day = raw.date()
+    elif isinstance(raw, date):
+        day = raw
+    else:
+        try:
+            day = date.fromisoformat(str(raw or "")[:10])
+        except ValueError:
+            return ""
+    return market_date_for_report(day).isoformat()
+
+
+def _market_date_label(data: dict[str, Any]) -> str:
+    value = _market_date_value(data)
+    return f"市场日期 {value}" if value else ""
+
+
 def _parse_dt(value: Any) -> datetime | None:
     if value is None or value == "":
         return None
@@ -656,7 +675,7 @@ def _extreme_criterion(x: dict[str, Any]) -> str:
     return f"{zero_txt}（无法计算偏离倍数；判定规则为 6倍MAD{abs_txt}），非绝对阈值比较"
 
 
-def _alerts(data: dict[str, Any]) -> list[str]:
+def _alerts(data: dict[str, Any], *, include_extremes: bool = True) -> list[str]:
     alerts: list[str] = []
     q = data.get("quality") or {}
     status_label, _, _ = _quality_status(data)
@@ -670,24 +689,46 @@ def _alerts(data: dict[str, Any]) -> list[str]:
         alerts.append(f"缺失 P0 标的 {len(missing)} 个（保留在质量分母）")
     if stale:
         alerts.append(f"过期/不可比/错日标的 {len(stale)} 个")
-    for x in data.get("extremes") or []:
-        unit = "bp" if x.get("unit") == "bp" else "%"
-        move = x.get("move")
-        try:
-            move_num = float(move)
-            if not math.isfinite(move_num):
+    if include_extremes:
+        for x in data.get("extremes") or []:
+            unit = "bp" if x.get("unit") == "bp" else "%"
+            move = x.get("move")
+            try:
+                move_num = float(move)
+                if not math.isfinite(move_num):
+                    move_txt = f"—{unit}"
+                else:
+                    move_txt = fmt_signed_bp(move_num) if unit == "bp" else fmt_signed_pct(move_num)
+            except (TypeError, ValueError):
                 move_txt = f"—{unit}"
-            else:
-                move_txt = fmt_signed_bp(move_num) if unit == "bp" else fmt_signed_pct(move_num)
-        except (TypeError, ValueError):
-            move_txt = f"—{unit}"
-        alerts.append(
-            f"极端行情复核：{x.get('name_zh')} 1D {move_txt}，"
-            f"{_extreme_criterion(x)}，保留复核"
-        )
+            alerts.append(
+                f"极端行情复核：{x.get('name_zh')} 1D {move_txt}，"
+                f"{_extreme_criterion(x)}，保留复核"
+            )
     if not alerts:
-        alerts.append("未触发极端行情复核阈值，未发现需额外提示的异常。")
+        alerts.append(
+            "未触发极端行情复核阈值，未发现需额外提示的异常。"
+            if include_extremes
+            else "暂无其它异常或质量提示。"
+        )
     return alerts
+
+
+def _extreme_review_html(data: dict[str, Any]) -> str:
+    extremes = data.get("extremes") or []
+    if not extremes:
+        return "<p class='note'>未触发极端行情复核阈值。</p>"
+    ext_rows = "".join(
+        f"<tr><td>{_instrument_label(data, x.get('instrument_id') or '', name=x.get('name_zh'), symbol=x.get('symbol'))}</td>"
+        f"<td class='num'>{change_span(x.get('move'), 'bp' if x.get('unit') == 'bp' else 'pct')}</td>"
+        f"<td>{esc(_extreme_criterion(x))}</td></tr>"
+        for x in extremes
+    )
+    return (
+        "<div class='table-scroll'><table><thead><tr><th>标的</th>"
+        "<th class='num'>1D变动</th><th>复核依据</th></tr></thead>"
+        f"<tbody>{ext_rows}</tbody></table></div>"
+    )
 
 
 def _instrument_table(
@@ -721,6 +762,10 @@ def _instrument_table(
         first_cell = _instrument_label(data, iid)
         if group:
             first_cell = f"<span class='tag'>{esc(group)}</span>{first_cell}"
+        if iid in ("vxo", "vxv"):
+            note = _attr(inst, "notes", "")
+            rows.append(f"<tr><td>{first_cell}</td><td class='note' colspan='14'>{esc(note)}</td></tr>")
+            continue
         cells = [
             f"<td>{first_cell}</td>",
             f"<td class='num'>{esc(fmt_value(val, precision))}"
@@ -1645,6 +1690,8 @@ def svg_volatility(data: dict[str, Any], *, width: int = 920) -> str:
         if _attr(inst, "asset_class", None) != AssetClass.VOLATILITY:
             continue
         iid = str(_attr(inst, "id", ""))
+        if bool(_attr(inst, "computed", False)) or iid in ("vxo", "vxv"):
+            continue
         latest, _ = _value(data, iid)
         if latest is None or latest < 0:
             continue
@@ -1711,7 +1758,7 @@ def _chapter_overview(data: dict[str, Any]) -> str:
     late_note = ""
     if snap.get("is_late_catchup"):
         late_note = (
-            "<div class='banner warn'>本次为迟启动补运行：计划快照 07:30（北京时间），"
+            "<div class='banner warn'>本次为迟启动补运行：计划采集 09:00（北京时间），"
             f"实际采集 {esc(_fmt_beijing(snap.get('actual_collection_time_utc')))}（北京时间）；"
             "历史行情按观测日筛选，部分利率数据可能含事后修订，无法还原当时可见版本。</div>"
         )
@@ -1725,7 +1772,9 @@ def _chapter_overview(data: dict[str, Any]) -> str:
     lines_html = "".join(f"<li>{esc(item['text'])}</li>" for item in lines)
     if not lines_html:
         lines_html = "<li>暂无足够合格数据生成主线，请查看附录中的数据来源与质量。</li>"
-    alerts_html = "".join(f"<li>{esc(item)}</li>" for item in _alerts(data))
+    alerts_html = "".join(
+        f"<li>{esc(item)}</li>" for item in _alerts(data, include_extremes=False)
+    )
     return f"""
 <section id="overview">
 <h2>1. 速览</h2>
@@ -1736,6 +1785,8 @@ def _chapter_overview(data: dict[str, Any]) -> str:
 <ol class="summary-lines">{lines_html}</ol>
 <h3>核心资产速览</h3>
 {_core_asset_table(data)}
+<h3>极端行情复核</h3>
+{_extreme_review_html(data)}
 <h3>异常与质量提示</h3>
 <ul class="alert-list">{alerts_html}</ul>
 </section>"""
@@ -1744,27 +1795,11 @@ def _chapter_overview(data: dict[str, Any]) -> str:
 def _chapter_equities(data: dict[str, Any]) -> str:
     groups = ["equity_cn", "equity_hk", "equity_us", "equity_jp", "equity_kr", "equity_sg", "equity_my", "equity_vn", "equity_au", "equity_nz", "equity_eu", "equity_uk"]
     ids = [i.id for i in data["instrument_list"] if i.group in groups and i.id != "us_spx_ew"]
-    extremes = data.get("extremes") or []
-    ext_html = "<p class='note'>未触发极端行情复核阈值。</p>"
-    if extremes:
-        ext_rows = "".join(
-            f"<tr><td>{_instrument_label(data, x.get('instrument_id') or '', name=x.get('name_zh'), symbol=x.get('symbol'))}</td>"
-            f"<td class='num'>{change_span(x.get('move'), 'bp' if x.get('unit') == 'bp' else 'pct')}</td>"
-            f"<td>{esc(_extreme_criterion(x))}</td></tr>"
-            for x in extremes
-        )
-        ext_html = (
-            "<div class='table-scroll'><table><thead><tr><th>标的</th>"
-            "<th class='num'>1D变动</th><th>复核依据</th></tr></thead>"
-            f"<tbody>{ext_rows}</tbody></table></div>"
-        )
     charts = data.get("charts") or {}
     return f"""
 <section id="equities">
 <h2>2. 全球权益市场</h2>
 {_instrument_table(data, ids)}
-<h3>极端行情复核</h3>
-{ext_html}
 <div class='chart'>{svg_equity_comparison(charts.get('ranking') or [], charts.get('positions') or [])}</div>
 <div class='chart'><div class='chart-title'>近期走势</div>{svg_trends(charts.get('trends') or {})}</div>
 </section>"""
@@ -2190,8 +2225,11 @@ def _chapter_macro_news(data: dict[str, Any]) -> str:
         before = ev.get("before_market_close") or {}
         tags = [m for m, ok in before.items() if ok]
         tag_html = "".join(f"<span class='tag'>{esc(m)}收盘前</span>" for m in tags[:4])
-        if not tags:
-            tag_html = "<span class='tag warn'>晚于主要市场收盘，不用于解释先收盘</span>"
+        if (
+            before.get("US") is False
+            and _parse_dt(ev.get("published_at_utc")) is not None
+        ):
+            tag_html += "<span class='tag warn'>US盘后</span>"
         if raw_url and not _safe_url(raw_url):
             tag_html += "<span class='tag missing'>链接已移除非http(s)地址</span>"
         news_items.append(
@@ -2267,12 +2305,17 @@ def _chapter_followup(data: dict[str, Any]) -> str:
             else:
                 cells.append("<td></td>")
         holiday_rows.append("<tr>" + "".join(cells) + "</tr>")
+    start = _market_date_value(data)
+    date_span = ""
+    if start:
+        end = date.fromisoformat(start) + timedelta(days=6)
+        date_span = f"<div class='note'>{start} 至 {end.isoformat()}</div>"
     holiday_table = (
         "<div class='table-scroll holiday-scroll'><table class='holiday-table'>"
         f"<thead><tr>{holiday_head}</tr></thead>"
         f"<tbody>{''.join(holiday_rows)}</tbody></table></div>"
     )
-    holiday_empty = "" if holiday_rows else "<p class='note'>未来7天无主要市场假期记录</p>"
+    holiday_empty = "" if holiday_rows else "<p class='note'>本期无主要市场假期记录</p>"
     next_sched = fu.get("next_schedule_beijing") or {}
     return f"""
 <section id="followup">
@@ -2280,9 +2323,9 @@ def _chapter_followup(data: dict[str, Any]) -> str:
 <h3>待发布宏观事件</h3>
 {macro_html}
 <h3>市场假期</h3>
-{holiday_table}{holiday_empty}
+{date_span}{holiday_table}{holiday_empty}
 <h3>下次计划时间（北京时间）</h3>
-<p class='note'>快照 {esc(_fmt_beijing(next_sched.get('snapshot')))} · 冻结 {esc(_fmt_beijing(next_sched.get('freeze')))} · 交付 {esc(_fmt_beijing(next_sched.get('deliver')))}（均为北京时间）</p>
+<p class='note'>采集 {esc(_fmt_beijing(next_sched.get('snapshot')))} · 冻结 {esc(_fmt_beijing(next_sched.get('freeze')))} · 交付 {esc(_fmt_beijing(next_sched.get('deliver')))}（均为北京时间）</p>
 <p class='note'>仅供个人研究参考，不构成投资建议。</p>
 </section>"""
 
@@ -2335,7 +2378,7 @@ def _appendix_quality(data: dict[str, Any]) -> str:
 <div class="fold-body">
 <div class='meta'>报告日（北京时间业务日）：{esc(data.get('report_date'))} · 版本 v{esc(data.get('version'))}
 · 生成时间（UTC）：{esc(data.get('generated_at_utc'))}
-· 快照计划（UTC）：{esc(snap.get('planned_snapshot_time_utc'))} · 实际采集（UTC）：{esc(snap.get('actual_collection_time_utc'))}
+· 采集计划（UTC）：{esc(snap.get('planned_snapshot_time_utc'))} · 实际采集（UTC）：{esc(snap.get('actual_collection_time_utc'))}
 · 冻结（UTC）：{esc(snap.get('frozen_at_utc'))}</div>
 {"<div class='banner bad'>模拟数据识别：<b>离线夹具/模拟来源</b>，非真实行情。" + esc("；".join(reasons)) + "</div>" if fixture else ""}
 <p>质量状态：<b>{esc(status_label)}</b>；P0可比覆盖率 {coverage:.1%}（{comparable}/{expected}）；核心市场：{'完整' if core_complete else '不完整'}；系统性错日：{'是' if systemic else '否'}；真实休市排除 {len(excluded)} 个；缺失 {len(missing)} 个（保留在分母）。</p>
@@ -2361,7 +2404,8 @@ def _hero_fixture_banner(data: dict[str, Any]) -> str:
 
 def render_html(data: dict[str, Any]) -> str:
     fixture, _ = fixture_detection(data)
-    base_title = f"全球市场日报 {data.get('report_date')}"
+    date_label = _market_date_label(data)
+    base_title = f"全球市场日报 {date_label}".rstrip()
     title = f"{base_title}（模拟数据，非真实行情）" if fixture else base_title
     h1 = "全球市场日报"
     if fixture:
@@ -2392,7 +2436,7 @@ def render_html(data: dict[str, Any]) -> str:
         ]
     )
     fixture_banner = _hero_fixture_banner(data)
-    meta_dates = esc(data.get("report_date"))
+    meta_dates = esc(date_label)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2472,9 +2516,10 @@ def render_email_body(data: dict[str, Any]) -> str:
             f"<div style='color:#5d6f7f;font-size:11px;font-weight:400'>识别依据：{esc('；'.join(reasons))}</div>"
             "</div>"
         )
-    title = f"全球市场日报 {esc(data.get('report_date'))}（v{esc(data.get('version'))}）"
+    date_label = esc(_market_date_label(data))
+    title = f"全球市场日报 {date_label}（v{esc(data.get('version'))}）"
     if fixture:
-        title = f"全球市场日报（模拟数据，非真实行情） {esc(data.get('report_date'))}（v{esc(data.get('version'))}）"
+        title = f"全球市场日报（模拟数据，非真实行情） {date_label}（v{esc(data.get('version'))}）"
     meta = (
         f"北京时间业务日 {esc(data.get('report_date'))} · "
         f"生成（北京时间）{esc(_fmt_beijing(data.get('generated_at_utc')))}"
@@ -2482,8 +2527,8 @@ def render_email_body(data: dict[str, Any]) -> str:
     late_html = ""
     if (data.get("snapshot") or {}).get("is_late_catchup"):
         late_html = (
-            "<p style='color:#8a5a00;font-size:12px'>注：本次为迟启动补运行，实际采集时间已注明，"
-            "未伪造07:30快照。历史行情按观测日筛选，部分利率数据可能含事后修订，"
+            "<p style='color:#8a5a00;font-size:12px'>注：本次为迟启动补运行，实际采集时间已注明。"
+            "历史行情按观测日筛选，部分利率数据可能含事后修订，"
             "无法还原当时可见版本。</p>"
         )
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -2517,13 +2562,15 @@ def render_email_body(data: dict[str, Any]) -> str:
 def render_text(data: dict[str, Any]) -> str:
     fixture, reasons = fixture_detection(data)
     q_text = _quality_compact_text(data)
+    date_label = _market_date_label(data)
     lines = [
-        f"全球市场日报 {data.get('report_date')}（v{data.get('version')}）",
+        f"全球市场日报 {date_label}（v{data.get('version')}）",
     ]
     if fixture:
         lines.append(f"【模拟数据 · 非真实行情】离线夹具/模拟来源：{'；'.join(reasons)}")
     lines.extend(
         [
+            f"报告日（北京时间业务日）：{data.get('report_date')}",
             q_text,
             f"生成时间（北京时间）：{_fmt_beijing(data.get('generated_at_utc'))}",
             "",
@@ -2548,7 +2595,7 @@ def render_text(data: dict[str, Any]) -> str:
         lines.append(f"- {alert}")
     if (data.get("snapshot") or {}).get("is_late_catchup"):
         late_text = (
-            "注：本次为迟启动补运行，实际采集时间已注明，未伪造07:30快照。"
+            "注：本次为迟启动补运行，实际采集时间已注明。"
             "历史行情按观测日筛选，部分利率数据可能含事后修订，无法还原当时可见版本。"
         )
         lines.extend(["", late_text])

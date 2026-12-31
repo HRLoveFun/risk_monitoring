@@ -14,10 +14,10 @@ import math
 import re
 import threading
 import weakref
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
-from daily_report.calendar import previous_trading_day
+from daily_report.calendar import is_trading_day, market_timezone, previous_trading_day
 from daily_report.fetchers.fred import FredFetcher
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult, YahooFetcher
@@ -296,6 +296,17 @@ def parse_bis_cbpol_csv(text: str) -> list[tuple[date, float]]:
         if d is not None and v is not None:
             out[d] = v
     return sorted(out.items())
+
+
+def _mof_jgb_release_utc(trading_day: date) -> datetime:
+    """MOF publishes a JGB trading day's rates at 09:30 Tokyo next JP business day."""
+    release_day = trading_day + timedelta(days=1)
+    while not is_trading_day("JP", release_day):
+        release_day += timedelta(days=1)
+    release_local = datetime.combine(
+        release_day, time(9, 30), tzinfo=market_timezone("JP")
+    )
+    return release_local.astimezone(timezone.utc)
 
 
 def parse_mof_jgb_csv(text: str, tenor: str) -> list[tuple[date, float]]:
@@ -695,11 +706,31 @@ class GlobalRatesFetcher:
         except Exception as exc:  # noqa: BLE001
             return [], type(exc).__name__
 
-    def _fetch_jgb(self, series_id: str, as_of: date) -> FetchResult:
+    def _fetch_jgb(
+        self,
+        series_id: str,
+        as_of: date,
+        *,
+        cutoff_utc: datetime | None = None,
+    ) -> FetchResult:
         tenor = self.MOF_SERIES[series_id]
-        # as_of is the target trading session. Its next-business-day release
-        # (09:30 JST) is after the 07:40 Beijing freeze, even on a late run.
-        cap = previous_trading_day("JP", as_of)
+        # MOF releases a JP trading day's rates at 09:30 Tokyo (08:30 Beijing)
+        # on the next Japanese business day. Include as_of only when that
+        # release has passed by the report's 09:10 Beijing freeze cutoff;
+        # without a cutoff keep the conservative legacy lag.
+        prev = previous_trading_day("JP", as_of)
+        if cutoff_utc is None:
+            cap = prev
+        else:
+            cutoff = (
+                cutoff_utc.replace(tzinfo=timezone.utc)
+                if cutoff_utc.tzinfo is None
+                else cutoff_utc.astimezone(timezone.utc)
+            )
+            if is_trading_day("JP", as_of) and _mof_jgb_release_utc(as_of) <= cutoff:
+                cap = as_of
+            else:
+                cap = prev
         start = cap - timedelta(days=self.JGB_LOOKBACK_DAYS)
         base = {
             "series": series_id, "tenor": tenor,
@@ -842,14 +873,15 @@ class GlobalRatesFetcher:
             return FetchResult(bars=[], source="banque_de_france", status="not_available", error=type(exc).__name__)
 
     def fetch_history(
-        self, series_id: str, *, as_of: date | None = None
+        self, series_id: str, *, as_of: date | None = None,
+        cutoff_utc: datetime | None = None,
     ) -> FetchResult:
         key = self.SERIES_ALIASES.get(series_id, series_id)
         if key in self.BIS_SYMBOLS:
             return self._fetch_bis(key)
         if key in self.MOF_SERIES:
             if as_of is not None:
-                return self._fetch_jgb(key, as_of)
+                return self._fetch_jgb(key, as_of, cutoff_utc=cutoff_utc)
             return self._fetch_mof(key)
         if key in self.BUNDESBANK_SERIES:
             return self._fetch_bundesbank(key)

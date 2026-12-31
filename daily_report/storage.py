@@ -424,7 +424,7 @@ class Storage:
             conn.commit()
 
     # ------------------------------------------------------------------
-    # Snapshots (07:30 / 07:40 freeze)
+    # Frozen daily report inputs
     # ------------------------------------------------------------------
     def get_snapshot(self, report_date: date) -> dict[str, Any] | None:
         with self.connect() as conn:

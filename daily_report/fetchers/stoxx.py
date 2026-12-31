@@ -15,13 +15,23 @@ from daily_report.metrics import shift_months
 
 STOXX_URL = "https://stoxx.com/index/SXXP/"
 STOXX_ISIN = "EU0009658202"
+VSTOXX_URL = "https://stoxx.com/index/V2TX/"
+VSTOXX_ISIN = "DE000A0C3QF1"
+V2TX_URL = VSTOXX_URL
+V2TX_ISIN = VSTOXX_ISIN
 
 
-def parse_stoxx_chart_data(html: str, *, as_of: date) -> list[tuple[date, float]]:
-    """Read the historical series only. The dropdown also lists other return variants."""
-    if not re.search(rf"""window\.index_isin\s*=\s*['"]{STOXX_ISIN}['"]""", html):
+def _parse_chart_data(
+    html: str,
+    *,
+    isin: str,
+    as_of: date,
+    identity_ok: bool,
+    trading_calendar: str | None = None,
+) -> list[tuple[date, float]]:
+    if not re.search(rf"""window\.index_isin\s*=\s*['"]{isin}['"]""", html):
         return []
-    if "SXXP" not in html or not re.search(r"EUR\s+\(?Price\b", html, re.I):
+    if not identity_ok:
         return []
     match = re.search(r"window\.chart_data\s*=\s*", html)
     if not match:
@@ -44,9 +54,41 @@ def parse_stoxx_chart_data(html: str, *, as_of: date) -> list[tuple[date, float]
             value = float(price)
         except (TypeError, ValueError, OverflowError, OSError):
             continue
-        if float(timestamp) > 0 and day <= as_of and math.isfinite(value) and value > 0:
+        if float(timestamp) <= 0 or day > as_of:
+            continue
+        if trading_calendar is not None and not is_trading_day(trading_calendar, day):
+            continue
+        if math.isfinite(value) and value > 0:
             closes[day] = value
     return sorted(closes.items())
+
+
+def parse_stoxx_chart_data(html: str, *, as_of: date) -> list[tuple[date, float]]:
+    """Read the historical series only. The dropdown also lists other return variants."""
+    identity_ok = "SXXP" in html and bool(re.search(r"EUR\s+\(?Price\b", html, re.I))
+    return _parse_chart_data(
+        html,
+        isin=STOXX_ISIN,
+        as_of=as_of,
+        identity_ok=identity_ok,
+    )
+
+
+def parse_vstoxx_chart_data(html: str, *, as_of: date) -> list[tuple[date, float]]:
+    """Read the VSTOXX (V2TX) EUR price series from the STOXX index page."""
+    identity_ok = bool(re.search(r"\bVSTOXX\b", html, re.I)) and bool(
+        re.search(r"EUR\s+\(?Price\b", html, re.I)
+    )
+    return _parse_chart_data(
+        html,
+        isin=VSTOXX_ISIN,
+        as_of=as_of,
+        identity_ok=identity_ok,
+        trading_calendar="EUREX",
+    )
+
+
+parse_v2tx_chart_data = parse_vstoxx_chart_data
 
 
 def apply_stoxx_official_backfill(

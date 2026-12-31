@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("preview", "collect", "deliver", "auto", "morning"),
         default="preview",
-        help="preview=本地预览(默认); collect=07:30快照; deliver=冻结快照交付; auto=单阶段自动; morning=同runner完成07:30/07:40/08:00",
+        help="preview=本地预览(默认); collect=09:00快照; deliver=冻结快照交付; auto=单阶段自动; morning=同runner完成09:00/09:10/09:30",
     )
     p.add_argument("--send", action="store_true", help="显式请求真实发送(还需 DAILY_REPORT_ENABLE_SEND=1)")
     p.add_argument("--report-date", help="报告日(北京时间业务日) YYYY-MM-DD，默认按 --now 的北京日期")
@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", help="数据/归档目录，默认 ~/DailyReport")
     p.add_argument("--fixture-dir", help="离线夹具目录(仅测试/演示，正式流程不使用)")
     p.add_argument("--backfill", action="store_true", help="回补：创建新版本，不修改原版文件")
-    p.add_argument("--wait", action="store_true", help="提前触发时等待至07:30窗口(受最大等待秒数限制)")
+    p.add_argument("--wait", action="store_true", help="提前触发时等待至09:00窗口(受最大等待秒数限制)")
     p.add_argument("--json", action="store_true", help="输出非敏感结果摘要 JSON")
     return p
 
@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
                         report_date=report_date.isoformat(),
                         status="waiting",
                         waiting=True,
-                        message="未到07:30快照窗口，未采集",
+                        message="未到09:00快照窗口，未采集",
                     )
                     _emit(outcome, args.json)
                     return 0
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001
             pass
         # Use the actual exception time (not the earlier entry time) for the
-        # 08:00 gate; early exceptions must not send alerts.
+        # 09:30 gate; early exceptions must not send alerts.
         exc_now = datetime.now(UTC)
         # Attempt deduped alert only for a real scheduled/delivery send path,
         # never in preview/fixture/simulated-time/backfill mode.

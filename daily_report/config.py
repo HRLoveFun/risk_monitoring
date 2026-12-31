@@ -275,7 +275,7 @@ def send_guard(
         from daily_report.calendar import schedule_times_utc
 
         if now_utc < schedule_times_utc(report_date)["deliver"]:
-            return False, "08:00(北京时间)前禁止对外发送"
+            return False, "09:30(北京时间)前禁止对外发送"
     if in_github_actions():
         cloud_ok = (
             settings.persistence == "github_branch"

@@ -134,6 +134,8 @@ def _calendar_from_object(obj: Any) -> str | None:
         group = str(getattr(obj, "group", "") or "")
         if ptype == PriceType.CRYPTO.value:
             return "CRYPTO"
+        if ptype in (PriceType.FX.value, PriceType.SPOT.value):
+            return "FX"
         if ptype in (
             PriceType.FUTURES_CLOSE.value,
             PriceType.FUTURES_SETTLEMENT.value,
@@ -168,6 +170,8 @@ def _calendar_for_price_type(cal: str | None, price_type: PriceType | str) -> st
     ptype = str(price_type)
     if ptype == PriceType.CRYPTO.value:
         return "CRYPTO"
+    if ptype in (PriceType.FX.value, PriceType.SPOT.value):
+        return "FX"
     if ptype in (
         PriceType.FUTURES_CLOSE.value,
         PriceType.FUTURES_SETTLEMENT.value,

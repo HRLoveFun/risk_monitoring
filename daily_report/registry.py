@@ -16,7 +16,6 @@ from daily_report.calendar import (
     is_trading_day,
     last_trading_day,
     market_close_utc,
-    market_timezone,
     previous_trading_day,
     schedule_times_utc,
     to_beijing,
@@ -35,26 +34,17 @@ from daily_report.fetchers.yahoo import FetchResult, YahooFetcher
 from daily_report.futures import FuturesContract, compute_futures_summary
 from daily_report.instruments import (
     CFTC_MARKETS,
+    DAILY_CLOSE_IDS,
     FUTURES_FAMILIES,
     INSTRUMENTS,
     INSTRUMENT_LIST,
-    SNAPSHOT_INSTRUMENTS,
 )
 from daily_report.models import AssetClass, DataStatus, Observation, PriceType, QuoteSnapshot
 
 logger = logging.getLogger("daily_report")
 
 CROSS_CHECK_STOOQ = {"us_spx", "hk_hsi", "jp_n225", "uk_ftse100"}
-
-SNAPSHOT_REQUIRED_IDS = frozenset(
-    inst.id
-    for inst in INSTRUMENT_LIST
-    if inst.asset_class in (AssetClass.FX, AssetClass.CRYPTO)
-    or inst.price_type in (PriceType.FX, PriceType.SPOT, PriceType.CRYPTO)
-)
-SNAPSHOT_TARGET_SECONDS_TOLERANCE = 60.0
-SNAPSHOT_MAX_DATA_AGE = timedelta(minutes=45)
-SNAPSHOT_MAX_WORKERS = 16
+DAILY_CLOSE_ID_SET = frozenset(DAILY_CLOSE_IDS)
 HISTORY_MAX_WORKERS = 8
 
 
@@ -137,17 +127,18 @@ def _is_crypto(inst: Any) -> bool:
 
 def _expected_history_session(inst: Any, report_date: date, now_utc: datetime) -> date:
     """Latest completed local session strictly before the Beijing report date."""
+    if _is_crypto(inst):
+        # A UTC candle becomes available at midnight, including on weekends.
+        return min(report_date, now_utc.astimezone(UTC).date()) - timedelta(days=1)
     cal = inst.calendar
     if cal == "GLOBAL":
-        if inst.price_type in (PriceType.FUTURES_CLOSE, PriceType.FUTURES_SETTLEMENT) or inst.group == "commodity":
+        # Only futures contracts follow the US exchange calendar; spot metals
+        # and FX have a separate calendar.
+        if inst.price_type in (PriceType.FUTURES_CLOSE, PriceType.FUTURES_SETTLEMENT):
             cal = "US"
-        elif _is_crypto(inst):
-            cal = "GLOBAL"
-        else:
-            cal = "GLOBAL"
     anchor = report_date - timedelta(days=1)
-    if cal == "GLOBAL":
-        d = last_trading_day("GLOBAL", anchor)
+    if cal in ("GLOBAL", "FX"):
+        d = last_trading_day(cal, anchor)
         return d
     d = last_trading_day(cal, anchor)
     # A session that has not closed yet at collection time is not complete.
@@ -190,6 +181,8 @@ def _obs_from_result(
     meta: dict[str, Any] = dict(res.meta or {})
     if res.error:
         meta["error"] = res.error
+    if instrument_id in DAILY_CLOSE_ID_SET:
+        meta["daily_close"] = True
     meta["expected_session_date"] = expected.isoformat()
     future_count = len(raw_bars) - len(bars)
     if future_count:
@@ -334,9 +327,22 @@ def _official_value_and_date(official: Any) -> tuple[float | None, date | None]:
 
 def _restrict_result(res: FetchResult, as_of: date) -> FetchResult:
     bars = [(d, v) for d, v in res.bars if d <= as_of]
-    if len(bars) == len(res.bars) and not (res.status == "ok" and not bars):
-        return res
     meta = dict(res.meta or {})
+    hl = meta.get("daily_high_low")
+    if isinstance(hl, dict):
+        filtered_hl = {
+            k: v
+            for k, v in hl.items()
+            if (day := _parse_date_any(k)) is not None and day <= as_of
+        }
+        if len(filtered_hl) != len(hl):
+            meta["daily_high_low"] = filtered_hl
+    if (
+        len(bars) == len(res.bars)
+        and not (res.status == "ok" and not bars)
+        and meta == (res.meta or {})
+    ):
+        return res
     if len(res.bars) > len(bars):
         meta["filtered_after_as_of"] = len(res.bars) - len(bars)
     status = res.status
@@ -351,6 +357,13 @@ def _restrict_result(res: FetchResult, as_of: date) -> FetchResult:
         error=error,
         meta=meta,
     )
+
+
+def _has_valid_daily_close(result: FetchResult | None, as_of: date) -> bool:
+    if result is None or str(result.status or "").lower() not in ("ok", "normal", "success"):
+        return False
+    dates = {d for d, v in result.bars if _finite(v) and float(v) > 0}
+    return as_of in dates and previous_trading_day("FX", as_of) in dates
 
 
 def _fetch_one(
@@ -462,7 +475,7 @@ def _fetch_one(
                 break
             global_rates = GlobalRatesFetcher(http, use_yfinance=use_yfinance)
             if inst.symbol in ("JP2Y", "JP10Y", "JP30Y"):
-                raw_res = global_rates.fetch_history(inst.symbol, as_of=as_of)
+                raw_res = global_rates.fetch_history(inst.symbol, as_of=as_of, cutoff_utc=now_utc)
             else:
                 raw_res = global_rates.fetch_history(inst.symbol)
             res = _restrict_result(raw_res, as_of)
@@ -512,6 +525,12 @@ def _fetch_one(
                 if backup.status == "ok":
                     result = backup
                     break
+    if inst.price_type in (PriceType.FX, PriceType.SPOT) and not _has_valid_daily_close(result, as_of):
+        from daily_report.fetchers.spot import fetch_spot_history
+
+        spot_res = fetch_spot_history(inst_id, http=http, as_of=as_of)
+        if _has_valid_daily_close(spot_res, as_of) and (result is None or result.status != "conflict"):
+            result = _restrict_result(spot_res, as_of)
     if result is None:
         # Try backup symbols through Yahoo before giving up.
         for fb in inst.fallback_symbols:
@@ -546,368 +565,13 @@ def _fetch_one(
         from daily_report.fetchers.stoxx import apply_stoxx_official_backfill
 
         result = apply_stoxx_official_backfill(inst_id, result, http=http, as_of=as_of)
+    if inst.price_type in (PriceType.FX, PriceType.SPOT):
+        result.bars = [(d, v) for d, v in result.bars if is_trading_day("FX", d) and v > 0]
+    if inst.asset_class == AssetClass.VOLATILITY:
+        from daily_report.fetchers.volatility import volatility_fallback
+
+        result = volatility_fallback(inst_id, result, http=http, as_of=as_of)
     return inst_id, result, meta_extra
-
-
-def _snapshot_worker(
-    inst_id: str,
-    inst: Any,
-    yahoo: YahooFetcher,
-    target_snapshot: datetime,
-    now_utc: datetime,
-    base_mono: float,
-) -> dict[str, Any]:
-    t0 = time.monotonic()
-    started = now_utc + timedelta(seconds=max(0.0, t0 - base_mono))
-    exc_name = ""
-    try:
-        # The source filters minute bars around the target timestamp; pass the
-        # converted 07:30 Beijing target (23:30 UTC previous day), never the
-        # process start time.  Also pass the real request start for bounded
-        # dated spot-slot visibility, while remaining compatible with simple
-        # test doubles that only accept the original three arguments.
-        try:
-            raw = yahoo.fetch_snapshot_quote(
-                inst.symbol,
-                inst.market,
-                target_snapshot,
-                request_started_utc=started,
-            )
-        except TypeError:
-            raw = yahoo.fetch_snapshot_quote(inst.symbol, inst.market, target_snapshot)
-        if (
-            isinstance(raw, dict)
-            and str(raw.get("status", "")).lower() == "not_available"
-            and str(raw.get("error", "")).upper() == "HTTP404"
-            and getattr(yahoo, "spot_fetcher", None) is not None
-        ):
-            spot = getattr(yahoo, "spot_fetcher")
-            if hasattr(spot, "fetch_snapshot"):
-                try:
-                    raw = spot.fetch_snapshot(
-                        inst.symbol, target_snapshot, request_started_utc=started
-                    )
-                except Exception as exc:  # noqa: BLE001 - isolate fallback failure
-                    raw = {"status": "not_available", "error": type(exc).__name__}
-        if not isinstance(raw, dict):
-            raw = {"status": "not_available", "error": "invalid_response"}
-    except Exception as exc:  # noqa: BLE001 - isolate per-instrument failures
-        exc_name = type(exc).__name__
-        raw = {"status": "not_available", "error": exc_name}
-    t1 = time.monotonic()
-    completed = now_utc + timedelta(seconds=max(0.0, t1 - base_mono))
-    return {
-        "instrument_id": inst_id,
-        "raw": raw,
-        "started_at_utc": started,
-        "completed_at_utc": completed,
-        "elapsed_seconds": max(0.0, t1 - t0),
-        "exception": exc_name,
-    }
-
-
-def _quote_from_snapshot_outcome(
-    outcome: dict[str, Any],
-    inst: Any,
-    *,
-    target_snapshot: datetime,
-    freeze_cutoff: datetime,
-    normal_window: bool,
-) -> QuoteSnapshot:
-    raw = dict(outcome.get("raw") or {})
-    started: datetime = outcome.get("started_at_utc") or target_snapshot
-    completed: datetime = outcome.get("completed_at_utc") or started
-    raw_meta = raw.get("meta")
-    meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-    status_raw = str(raw.get("status", "missing")).strip().lower()
-    error = str(raw.get("error") or outcome.get("exception") or "")
-    price = _num(raw.get("price"))
-    previous_price = _num(raw.get("previous_price"))
-    if previous_price is None:
-        previous_price = _num(meta.get("previous_price"))
-    change_pct = _num(raw.get("change_24h_pct"))
-    # A 24h change without a matched previous value is not evidence; never
-    # fabricate a zero or derive a previous price from a claimed change.
-    if previous_price is None:
-        change_pct = None
-    elif change_pct is None and price is not None and previous_price not in (None, 0):
-        change_pct = (price / previous_price - 1.0) * 100.0
-
-    captured = _parse_dt_any(
-        raw.get("captured_at_utc")
-        or raw.get("observed_at_utc")
-        or meta.get("captured_at_utc")
-        or meta.get("quote_time_utc")
-        or meta.get("observed_at_utc")
-    )
-    missing_timestamp = captured is None
-    captured_inferred = False
-    if captured is None:
-        captured = completed
-        captured_inferred = True
-
-    if status_raw in ("holiday", "closed", "market_closed", "market-closed", "closed_market"):
-        status = DataStatus.HOLIDAY
-    elif status_raw in ("delayed", "late"):
-        status = DataStatus.DELAYED
-    elif status_raw == "stale":
-        status = DataStatus.STALE
-    elif status_raw == "conflict":
-        status = DataStatus.CONFLICT
-    elif status_raw == "missing":
-        status = DataStatus.MISSING
-    elif status_raw in ("not_available", "unavailable", "error", ""):
-        status = DataStatus.NOT_AVAILABLE if price is None else DataStatus.OK
-    elif status_raw in ("ok", "normal", "success"):
-        status = DataStatus.OK if price is not None else DataStatus.MISSING
-    else:
-        status = DataStatus.NOT_AVAILABLE if price is None else DataStatus.OK
-
-    if missing_timestamp:
-        # No actual provider timestamp: never promote a price to normal.
-        if status == DataStatus.OK:
-            status = DataStatus.MISSING
-        if status == DataStatus.MISSING:
-            price = None
-            previous_price = None
-            change_pct = None
-        error = error or "missing_actual_timestamp"
-        meta["captured_at_inferred"] = True
-
-    if meta.get("market_closed") or meta.get("is_holiday") or meta.get("holiday"):
-        status = DataStatus.HOLIDAY
-
-    if status == DataStatus.OK and captured < target_snapshot - SNAPSHOT_MAX_DATA_AGE:
-        captured_d = captured.astimezone(UTC).date()
-        target_d = target_snapshot.astimezone(UTC).date()
-        closed = False
-        if target_d > captured_d and not _is_crypto(inst):
-            cur_d = captured_d + timedelta(days=1)
-            closed = True
-            while cur_d <= target_d:
-                if is_trading_day("GLOBAL", cur_d):
-                    closed = False
-                    break
-                cur_d += timedelta(days=1)
-        if closed:
-            status = DataStatus.HOLIDAY
-            meta["closed_market_gap"] = True
-        else:
-            status = DataStatus.STALE
-            meta["stale_snapshot"] = True
-        meta["stale_seconds"] = (target_snapshot - captured).total_seconds()
-
-    data_late = bool(meta.get("late_arrival"))
-    if captured > target_snapshot + timedelta(seconds=SNAPSHOT_TARGET_SECONDS_TOLERANCE):
-        data_late = True
-    request_late = bool(
-        started > target_snapshot + timedelta(seconds=SNAPSHOT_TARGET_SECONDS_TOLERANCE)
-        or (
-            normal_window
-            and completed > target_snapshot + timedelta(seconds=SNAPSHOT_TARGET_SECONDS_TOLERANCE)
-        )
-    )
-    if data_late and status == DataStatus.OK:
-        status = DataStatus.DELAYED
-
-    excluded_reason: str | None = None
-    if captured > freeze_cutoff:
-        excluded_reason = "captured_after_freeze_cutoff"
-    elif normal_window and completed > freeze_cutoff:
-        excluded_reason = "completed_after_freeze_cutoff"
-    if excluded_reason:
-        status = DataStatus.REFERENCE_ONLY
-
-    prev_time = _parse_dt_any(
-        meta.get("previous_quote_time_utc")
-        or meta.get("previous_captured_at_utc")
-        or meta.get("baseline_time_utc")
-    )
-    if prev_time is not None:
-        meta["previous_baseline_date"] = to_beijing(prev_time).date().isoformat()
-    elif previous_price is not None and _finite(previous_price) and float(previous_price) > 0:
-        # Explicit actual 24h previous Beijing date; never rename weekend dates.
-        meta["previous_baseline_date"] = to_beijing(
-            captured - timedelta(hours=24)
-        ).date().isoformat()
-    existing_snapshot_basis = meta.get("snapshot_basis")
-    meta.update(
-        {
-            "is_snapshot": True,
-            "snapshot_basis": existing_snapshot_basis or "0730_beijing_intraday_completion",
-            "baseline_date": to_beijing(captured).date().isoformat(),
-            "target_snapshot_utc": target_snapshot.isoformat(),
-            "started_at_utc": started.isoformat(),
-            "completed_at_utc": completed.isoformat(),
-            "captured_at_inferred": captured_inferred or missing_timestamp,
-            "late_arrival": data_late,
-            "request_late": request_late,
-            "excluded_reason": excluded_reason,
-            "raw_status": status_raw,
-        }
-    )
-    if error:
-        meta["error"] = error
-    return QuoteSnapshot(
-        instrument_id=inst.id,
-        captured_at_utc=captured,
-        price=price,
-        previous_price=previous_price,
-        change_24h_pct=change_pct,
-        source=str(raw.get("source", "yahoo")),
-        status=status,
-        price_type=inst.price_type,
-        meta=meta,
-    )
-
-
-def _timeout_quote(
-    inst: Any,
-    *,
-    target_snapshot: datetime,
-    deadline_logical: datetime,
-    reason: str,
-) -> QuoteSnapshot:
-    meta = {
-        "is_snapshot": True,
-        "target_snapshot_utc": target_snapshot.isoformat(),
-        "started_at_utc": target_snapshot.isoformat(),
-        "completed_at_utc": deadline_logical.isoformat(),
-        "captured_at_inferred": True,
-        "late_arrival": True,
-        "excluded_reason": reason,
-        "raw_status": "timeout",
-        "error": reason,
-    }
-    return QuoteSnapshot(
-        instrument_id=inst.id,
-        captured_at_utc=deadline_logical,
-        price=None,
-        previous_price=None,
-        change_24h_pct=None,
-        source="yahoo_snapshot",
-        status=DataStatus.NOT_AVAILABLE,
-        price_type=inst.price_type,
-        meta=meta,
-    )
-
-
-def _snapshot_series(
-    quote: QuoteSnapshot,
-    inst: Any,
-) -> list[tuple[date, float]]:
-    if quote.status != DataStatus.OK or quote.price is None or not _finite(quote.price):
-        return []
-    captured = quote.captured_at_utc
-    if captured.tzinfo is None:
-        captured = captured.replace(tzinfo=UTC)
-    captured = captured.astimezone(UTC)
-    current_d = to_beijing(captured).date()
-    by_date: dict[date, float] = {current_d: float(quote.price)}
-    prev_price = quote.previous_price
-    if prev_price is not None and _finite(prev_price) and float(prev_price) > 0:
-        meta = quote.meta or {}
-        prev_time = _parse_dt_any(
-            meta.get("previous_quote_time_utc")
-            or meta.get("previous_captured_at_utc")
-            or meta.get("baseline_time_utc")
-        )
-        if prev_time is not None:
-            prev_d = to_beijing(prev_time).date()
-        else:
-            prev_d = to_beijing(captured - timedelta(hours=24)).date()
-        # Explicit baseline date only: never rename Sunday to Friday.
-        by_date[prev_d] = float(prev_price)
-    return sorted(by_date.items())
-
-
-def _obs_and_series_from_snapshot(
-    inst_id: str,
-    inst: Any,
-    quote: QuoteSnapshot,
-) -> tuple[Observation, list[tuple[date, float]]]:
-    meta = dict(quote.meta or {})
-    completed = _parse_dt_any(meta.get("completed_at_utc")) or quote.captured_at_utc
-    captured = quote.captured_at_utc
-    if captured.tzinfo is None:
-        captured = captured.replace(tzinfo=UTC)
-    captured = captured.astimezone(UTC)
-    local_date = to_beijing(captured).date()
-    meta["captured_at_utc"] = captured.isoformat()
-    meta["baseline_date"] = local_date.isoformat()
-    meta["snapshot_history_basis"] = "0730_beijing_intraday_completion"
-    meta["previous_price"] = quote.previous_price
-    meta["change_24h_pct"] = quote.change_24h_pct
-    meta["is_snapshot"] = True
-    excluded = bool(meta.get("excluded_reason"))
-    status = quote.status
-    value = quote.price
-    if excluded:
-        status = DataStatus.REFERENCE_ONLY
-        value = None
-        meta["reference_only"] = True
-    elif status != DataStatus.OK:
-        meta["reference_only"] = True
-    if status == DataStatus.OK and value is None:
-        status = DataStatus.MISSING
-    obs = Observation(
-        instrument_id=inst_id,
-        trade_date=local_date if value is not None else None,
-        local_trade_date=local_date if value is not None else None,
-        value=value,
-        source=quote.source or "yahoo_snapshot",
-        price_type=inst.price_type,
-        unit=inst.unit,
-        status=status,
-        fetched_at_utc=completed,
-        observation_time_utc=captured if value is not None else None,
-        timezone=inst.calendar,
-        meta=meta,
-    )
-    return obs, _snapshot_series(quote, inst)
-
-
-def _reference_obs_from_snapshot(
-    inst_id: str,
-    inst: Any,
-    quote: QuoteSnapshot,
-) -> tuple[Observation, list[tuple[date, float]]]:
-    meta = dict(quote.meta or {})
-    completed = _parse_dt_any(meta.get("completed_at_utc")) or quote.captured_at_utc
-    captured = quote.captured_at_utc
-    if captured.tzinfo is None:
-        captured = captured.replace(tzinfo=UTC)
-    captured = captured.astimezone(UTC)
-    local_date = to_beijing(captured).date()
-    meta["baseline_date"] = local_date.isoformat()
-    status = quote.status
-    value = quote.price
-    if quote.status == DataStatus.OK:
-        status = DataStatus.REFERENCE_ONLY
-    if meta.get("excluded_reason"):
-        status = DataStatus.REFERENCE_ONLY
-        value = None
-    meta["reference_only"] = True
-    meta.setdefault("reference_reason", "continuous_unknown_month")
-    meta["is_snapshot"] = True
-    obs = Observation(
-        instrument_id=inst_id,
-        trade_date=local_date if value is not None else None,
-        local_trade_date=local_date if value is not None else None,
-        value=value,
-        source=quote.source or "yahoo_snapshot",
-        price_type=inst.price_type,
-        unit=inst.unit,
-        status=status,
-        fetched_at_utc=completed,
-        observation_time_utc=captured if value is not None else None,
-        timezone=inst.calendar,
-        meta=meta,
-    )
-    # Reference-only continuous snapshots must never enter precise metrics;
-    # still keep only snapshot-derived points (never daily bars/future).
-    series = _snapshot_series(quote, inst) if quote.status == DataStatus.OK else []
-    return obs, series
 
 
 def _timed_call(
@@ -998,8 +662,6 @@ def _spot_context(
         bj = to_beijing(dt)
         if bj.hour == 7 and bj.minute == 30:
             is_snapshot = True
-    if spot_id in SNAPSHOT_INSTRUMENTS:
-        is_snapshot = True
     currency = inst.currency
     if not currency and inst.unit.startswith("美元"):
         currency = "USD"
@@ -1173,85 +835,6 @@ def _futures_instrument_data(
     return obs, sorted(points.items())
 
 
-def _live_snapshot_quotes(
-    http: HttpClient,
-    report_date: date,
-    now_utc: datetime,
-    *,
-    target_snapshot_utc: datetime | None = None,
-    freeze_cutoff_utc: datetime | None = None,
-) -> dict[str, QuoteSnapshot]:
-    """Fetch the 07:30 snapshot concurrently with a bounded total budget.
-
-    Kept as a public-compatible helper; ``collect_bundle`` starts the same
-    worker tasks earlier so snapshot requests do not wait behind histories.
-    """
-    times = schedule_times_utc(report_date)
-    target_snapshot = target_snapshot_utc or times["snapshot"]
-    freeze_cutoff = freeze_cutoff_utc or times["freeze"]
-    normal_window = now_utc <= freeze_cutoff
-    base_mono = time.monotonic()
-    if normal_window:
-        budget_seconds = max(0.0, (freeze_cutoff - now_utc).total_seconds())
-    else:
-        budget_seconds = 40.0
-    deadline_mono = base_mono + budget_seconds
-    deadline_logical = now_utc + timedelta(seconds=budget_seconds)
-    yahoo = YahooFetcher(http, use_yfinance=False)
-    pool = ThreadPoolExecutor(
-        max_workers=min(SNAPSHOT_MAX_WORKERS, max(1, len(SNAPSHOT_INSTRUMENTS)))
-    )
-    futures: dict[Future[Any], str] = {}
-    try:
-        for inst_id in SNAPSHOT_INSTRUMENTS:
-            inst = INSTRUMENTS.get(inst_id)
-            if inst is None:
-                continue
-            futures[
-                pool.submit(
-                    _snapshot_worker,
-                    inst_id,
-                    inst,
-                    yahoo,
-                    target_snapshot,
-                    now_utc,
-                    base_mono,
-                )
-            ] = inst_id
-        done, pending = _wait_with_deadline(futures, deadline_mono)
-        out: dict[str, QuoteSnapshot] = {}
-        for fut, inst_id in futures.items():
-            inst = INSTRUMENTS[inst_id]
-            if fut in done:
-                outcome = done[fut]
-                if isinstance(outcome, Exception):
-                    outcome = {
-                        "instrument_id": inst_id,
-                        "raw": {"status": "not_available", "error": type(outcome).__name__},
-                        "started_at_utc": now_utc,
-                        "completed_at_utc": now_utc,
-                        "elapsed_seconds": 0.0,
-                        "exception": type(outcome).__name__,
-                    }
-                out[inst_id] = _quote_from_snapshot_outcome(
-                    outcome,
-                    inst,
-                    target_snapshot=target_snapshot,
-                    freeze_cutoff=freeze_cutoff,
-                    normal_window=normal_window,
-                )
-            else:
-                out[inst_id] = _timeout_quote(
-                    inst,
-                    target_snapshot=target_snapshot,
-                    deadline_logical=deadline_logical,
-                    reason="snapshot_deadline_timeout",
-                )
-        return out
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-
 def _fixture_futures(
     futures_contracts: dict[str, dict[date, list[FuturesContract]]],
     observations: dict[str, Observation],
@@ -1335,8 +918,7 @@ def collect_bundle(
     if normal_window:
         budget_seconds = max(0.0, (freeze_cutoff - now_utc).total_seconds())
     else:
-        # Late catch-up still isolates failures, but must not fabricate a 07:30
-        # snapshot; captured_at > freeze cutoff is excluded below.
+        # Bound late collection independently of the original freeze deadline.
         budget_seconds = max(1.0, float(getattr(settings, "http_timeout", 20.0)) * 2.0)
     deadline_mono = base_mono + budget_seconds
     deadline_logical = now_utc + timedelta(seconds=budget_seconds)
@@ -1371,29 +953,7 @@ def collect_bundle(
     quotes: dict[str, QuoteSnapshot] = {}
     constituents: dict[str, Any] = {}
 
-    yahoo = YahooFetcher(http, use_yfinance=False)
-    snapshot_pool = ThreadPoolExecutor(
-        max_workers=min(SNAPSHOT_MAX_WORKERS, max(1, len(SNAPSHOT_INSTRUMENTS)))
-    )
-    snap_futures: dict[Future[Any], str] = {}
-    snapshot_meta_map: dict[str, dict[str, Any]] = {}
     try:
-        # Start 07:30 snapshot requests immediately, before any history wait.
-        for inst_id in SNAPSHOT_INSTRUMENTS:
-            inst = INSTRUMENTS.get(inst_id)
-            if inst is None:
-                continue
-            fut = snapshot_pool.submit(
-                _snapshot_worker,
-                inst_id,
-                inst,
-                yahoo,
-                target_snapshot,
-                now_utc,
-                base_mono,
-            )
-            snap_futures[fut] = inst_id
-
         # Futures settlement tasks also start early; they use the latest
         # completed US session, never blindly the Beijing report date.
         futures_as_of = _latest_completed_us_session(report_date, now_utc)
@@ -1415,10 +975,7 @@ def collect_bundle(
                 )
             ] = family
 
-        live_instruments = [
-            i for i in INSTRUMENT_LIST
-            if not i.computed and i.id not in SNAPSHOT_INSTRUMENTS
-        ]
+        live_instruments = [i for i in INSTRUMENT_LIST if not i.computed]
         history_pool = ThreadPoolExecutor(
             max_workers=min(HISTORY_MAX_WORKERS, max(1, len(live_instruments)))
         )
@@ -1431,7 +988,7 @@ def collect_bundle(
                     _fetch_one,
                     (inst.id,),
                     {
-                        "now_utc": now_utc,
+                        "now_utc": min(now_utc, freeze_cutoff) if inst.id.startswith("jp_y_") else now_utc,
                         "http": http,
                         "use_yfinance": use_yfinance,
                         "as_of": inst_as_of,
@@ -1506,52 +1063,6 @@ def collect_bundle(
                     base_mono=base_mono,
                 )
             ] = index_code
-
-        # Snapshot outcomes are processed as soon as they complete; failures
-        # are isolated per instrument and late/timed-out ones are marked.
-        snap_done, snap_pending = _wait_with_deadline(snap_futures, deadline_mono)
-        for fut in snap_futures:
-            inst_id = snap_futures[fut]
-            inst = INSTRUMENTS[inst_id]
-            if fut in snap_done:
-                outcome = snap_done[fut]
-                if isinstance(outcome, Exception):
-                    outcome = {
-                        "instrument_id": inst_id,
-                        "raw": {"status": "not_available", "error": type(outcome).__name__},
-                        "started_at_utc": now_utc,
-                        "completed_at_utc": now_utc,
-                        "elapsed_seconds": 0.0,
-                        "exception": type(outcome).__name__,
-                    }
-                quote = _quote_from_snapshot_outcome(
-                    outcome,
-                    inst,
-                    target_snapshot=target_snapshot,
-                    freeze_cutoff=freeze_cutoff,
-                    normal_window=normal_window,
-                )
-            else:
-                quote = _timeout_quote(
-                    inst,
-                    target_snapshot=target_snapshot,
-                    deadline_logical=deadline_logical,
-                    reason="snapshot_deadline_timeout",
-                )
-            quotes[inst_id] = quote
-            snapshot_meta_map[inst_id] = {
-                "status": str(quote.status),
-                "source": quote.source,
-                "captured_at_utc": quote.captured_at_utc.isoformat(),
-                "completed_at_utc": quote.meta.get("completed_at_utc"),
-                "late_arrival": bool(quote.meta.get("late_arrival")),
-                "request_late": bool(quote.meta.get("request_late")),
-                "baseline_date": quote.meta.get("baseline_date"),
-                "previous_baseline_date": quote.meta.get("previous_baseline_date"),
-                "excluded_reason": quote.meta.get("excluded_reason"),
-                "error": quote.meta.get("error", ""),
-            }
-        snapshot_pool.shutdown(wait=False, cancel_futures=True)
 
         hist_done, hist_pending = _wait_with_deadline(hist_futures, deadline_mono)
         for fut in hist_futures:
@@ -1644,36 +1155,6 @@ def collect_bundle(
                 "timed_out": timed_out,
             }
         futures_pool.shutdown(wait=False, cancel_futures=True)
-
-        # Apply snapshot quotes to FX / spot / BTC (required) and keep
-        # WTI/Brent continuous snapshot quotes reference-only.
-        for inst_id in SNAPSHOT_INSTRUMENTS:
-            inst = INSTRUMENTS.get(inst_id)
-            if inst is None:
-                continue
-            quote = quotes.get(inst_id)
-            if quote is None:
-                quote = _timeout_quote(
-                    inst,
-                    target_snapshot=target_snapshot,
-                    deadline_logical=deadline_logical,
-                    reason="snapshot_missing",
-                )
-                quotes[inst_id] = quote
-            if inst_id in SNAPSHOT_REQUIRED_IDS:
-                obs, series = _obs_and_series_from_snapshot(inst_id, inst, quote)
-            else:
-                obs, series = _reference_obs_from_snapshot(inst_id, inst, quote)
-            observations[inst_id] = obs
-            histories[inst_id] = series
-            source_status[inst_id] = {
-                "status": str(obs.status),
-                "source": obs.source,
-                "error": str(obs.meta.get("error", "")),
-                "extra": {
-                    "snapshot": snapshot_meta_map.get(inst_id, {}),
-                },
-            }
 
         futures_out: dict[str, dict[str, Any]] = {}
         for family, spec in FUTURES_FAMILIES.items():
@@ -1914,7 +1395,6 @@ def collect_bundle(
         # Ensure pools are not left waiting on slow requests if an unexpected
         # exception occurs.
         for pool in (
-            "snapshot_pool",
             "history_pool",
             "futures_pool",
             "aux_pool",
@@ -1929,10 +1409,6 @@ def collect_bundle(
 
     finished_mono = time.monotonic()
     completed_logical = now_utc + timedelta(seconds=max(0.0, finished_mono - base_mono))
-    snapshot_completed_values = [
-        q.meta.get("completed_at_utc") for q in quotes.values() if q.meta.get("completed_at_utc")
-    ]
-    snapshot_completed = max(snapshot_completed_values) if snapshot_completed_values else completed_logical.isoformat()
     return CollectionBundle(
         observations=observations,
         histories=histories,
@@ -1955,11 +1431,11 @@ def collect_bundle(
             "snapshot": {
                 "target_snapshot_utc": target_snapshot.isoformat(),
                 "started_at_utc": now_utc.isoformat(),
-                "completed_at_utc": snapshot_completed,
+                "completed_at_utc": completed_logical.isoformat(),
                 "deadline_utc": freeze_cutoff.isoformat(),
                 "elapsed_seconds": max(0.0, finished_mono - base_mono),
-                "timed_out": bool(snap_pending) if "snap_pending" in locals() else False,
-                "instruments": snapshot_meta_map,
+                "timed_out": False,
+                "instruments": {},
             },
             "futures_as_of_date": futures_as_of.isoformat(),
             "futures": futures_meta,

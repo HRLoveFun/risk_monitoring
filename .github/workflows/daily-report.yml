@@ -2,11 +2,11 @@ name: daily-report
 
 on:
   schedule:
-    # UTC Mon-Fri 23:20 = Beijing Tue-Sat 07:20 (cross-day UTC/Beijing).
+    # UTC Tue-Sat 00:50 = Beijing Tue-Sat 08:50 (same-day UTC/Beijing).
     # Includes Beijing Saturday morning covering Friday US close.
-    # The job waits in the same runner for 07:30 snapshot, 07:40 freeze,
-    # 08:00 Beijing delivery. Late starts record actual times.
-    - cron: "20 23 * * 1-5"
+    # The job waits in the same runner for 09:00 snapshot, 09:10 freeze,
+    # 09:30 Beijing delivery. Late starts record actual times.
+    - cron: "50 0 * * 2-6"
   workflow_dispatch:
     inputs:
       dry_run:

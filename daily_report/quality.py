@@ -21,7 +21,6 @@ from daily_report.calendar import (
     is_holiday,
     last_trading_day,
     previous_trading_day,
-    to_beijing,
 )
 from daily_report.instruments import core_instruments, p0_instruments
 from daily_report.models import (
@@ -31,7 +30,6 @@ from daily_report.models import (
     Instrument,
     Observation,
     PriceType,
-    QuoteSnapshot,
     ReportStatus,
 )
 
@@ -57,14 +55,25 @@ def _is_fx_or_spot_instrument(instrument: Instrument) -> bool:
     return instrument.price_type in (PriceType.FX, PriceType.SPOT)
 
 
-def _is_snapshot_instrument(instrument: Instrument) -> bool:
+def _is_daily_close_instrument(instrument: Instrument) -> bool:
     return _is_crypto_instrument(instrument) or _is_fx_or_spot_instrument(instrument)
 
 
+def _is_daily_close_obs(instrument: Instrument, obs: Observation | None) -> bool:
+    if not _is_daily_close_instrument(instrument):
+        return True
+    if obs is None:
+        return False
+    meta = obs.meta if isinstance(obs.meta, dict) else {}
+    return meta.get("daily_close") is True
+
+
 def _exchange_calendar(instrument: Instrument) -> str | None:
-    """Real exchange calendar for non-snapshot instruments."""
-    if _is_snapshot_instrument(instrument):
+    """Real calendar for daily instruments."""
+    if _is_crypto_instrument(instrument):
         return None
+    if _is_fx_or_spot_instrument(instrument):
+        return "FX"
     cal = instrument.calendar
     if cal == "GLOBAL":
         # GLOBAL futures in the registry are CME/NYMEX/COMEX/CBOT contracts;
@@ -80,73 +89,33 @@ def _exchange_calendar(instrument: Instrument) -> str | None:
 
 
 def expected_session_date(instrument: Instrument, report_date: date) -> date:
-    """Latest completed local session as of 08:00 Beijing report time.
+    """Latest completed daily session before the Beijing report date.
 
-    * BTC/crypto trades through weekends: the 07:30 Beijing snapshot belongs
-      to ``report_date`` itself.
-    * FX and spot quotes use the actual 07:30 snapshot, not an exchange close:
-      on a weekday the snapshot belongs to ``report_date``; on a weekend the
-      latest snapshot session is the preceding trading weekday.
-    * Exchange instruments use the real exchange calendar and roll back over
+    * BTC/crypto closes on UTC natural days, including weekends, so the latest
+      completed session is ``report_date - 1``.
+    * FX and spot follow the FX closing calendar and roll back over
+      weekends before ``report_date``.
+    * Other instruments use their real exchange calendar and roll back over
       local weekends/holidays before ``report_date``.
     """
+    anchor = report_date - timedelta(days=1)
     if _is_crypto_instrument(instrument):
-        return report_date
-    if _is_fx_or_spot_instrument(instrument):
-        return last_trading_day("GLOBAL", report_date)
+        return anchor
     cal = _exchange_calendar(instrument)
     if cal is None:
         # Unknown contract/calendar: fall back to the actual local calendar
         # day before the report, still rolling over weekends.
-        return last_trading_day("GLOBAL", report_date - timedelta(days=1))
-    anchor = report_date - timedelta(days=1)
+        return last_trading_day("GLOBAL", anchor)
     return last_trading_day(cal, anchor)
 
 
 def _previous_expected_session(instrument: Instrument, expected: date) -> date:
     if _is_crypto_instrument(instrument):
         return expected - timedelta(days=1)
-    if _is_fx_or_spot_instrument(instrument):
-        return previous_trading_day("GLOBAL", expected)
     cal = _exchange_calendar(instrument)
     if cal is None:
         return previous_trading_day("GLOBAL", expected)
     return previous_trading_day(cal, expected)
-
-
-def _obs_timestamp(obs: Observation):
-    return obs.observation_time_utc or obs.fetched_at_utc
-
-
-def _snapshot_freshness(
-    instrument: Instrument,
-    obs: Observation,
-    expected: date,
-    report_date: date,
-) -> tuple[bool, date | None]:
-    """Return (is_fresh_date, effective_date) for FX/spot/BTC snapshots."""
-    obs_date = obs.local_trade_date or obs.trade_date
-    ts = _obs_timestamp(obs)
-    if _is_crypto_instrument(instrument):
-        if ts is not None:
-            bj_date = to_beijing(ts).date()
-            if bj_date == report_date:
-                return True, report_date
-            return False, obs_date or bj_date
-        return obs_date == report_date, obs_date
-
-    # FX / spot: actual snapshot time is authoritative, not an exchange close.
-    if ts is not None:
-        bj_date = to_beijing(ts).date()
-        if bj_date != report_date:
-            return False, obs_date or bj_date
-        if obs_date is None:
-            return True, expected
-        # Local/UTC trade dates may be one day behind the Beijing snapshot date.
-        if abs((obs_date - expected).days) <= 1:
-            return True, expected
-        return False, obs_date
-    return obs_date == expected, obs_date
 
 
 def _weekday_market_holiday(cal: str, day: date) -> bool:
@@ -163,9 +132,7 @@ def _is_genuine_holiday(
     """Validate a missing/HOLIDAY marker against the real exchange calendar."""
     cal = _exchange_calendar(instrument)
     if cal is None:
-        # BTC/FX/spot and unknown GLOBAL contracts have no exchange HOLIDAY.
-        return False
-    if _is_snapshot_instrument(instrument):
+        # BTC and unknown GLOBAL contracts have no exchange HOLIDAY.
         return False
     if obs is None:
         return _weekday_market_holiday(cal, anchor_day)
@@ -205,31 +172,6 @@ def _select_p0_instruments(
     return selected
 
 
-def _snapshot_quote_comparable(
-    instrument: Instrument,
-    quote: QuoteSnapshot | None,
-    report_date: date,
-    obs: Observation | None,
-) -> bool:
-    """Use the report's exact snapshot 1D classification when quotes exist."""
-    if quote is None:
-        return False
-    try:
-        from daily_report.report import _quote_is_valid, _snapshot_metrics
-    except Exception:  # noqa: BLE001 - no circular import at module load
-        return False
-    if not _quote_is_valid(quote, instrument, report_date):
-        return False
-    try:
-        metrics = _snapshot_metrics(
-            instrument, quote, report_date, histories=None, obs=obs
-        )
-    except Exception:  # noqa: BLE001 - defensive boundary
-        return False
-    p1 = ((metrics.get("periods") or {}).get("periods") or {}).get("1D") or {}
-    return bool(p1.get("available")) and p1.get("status") == "ok"
-
-
 def evaluate_quality(
     report_date: date,
     observations: dict[str, Observation],
@@ -237,7 +179,7 @@ def evaluate_quality(
     instruments: Iterable[Instrument] | None = None,
     *,
     p0_ids: set[str] | None = None,
-    quotes: dict[str, QuoteSnapshot] | None = None,
+    quotes: dict[str, Any] | None = None,
 ) -> DataQuality:
     inst_list = list(instruments) if instruments is not None else p0_instruments()
     p0 = _select_p0_instruments(inst_list, p0_ids)
@@ -274,17 +216,10 @@ def evaluate_quality(
         expected_count += 1
         hist = histories.get(inst.id) or []
         prev_expected = _previous_expected_session(inst, exp)
-        if quotes is not None and _is_snapshot_instrument(inst):
-            # Report builds snapshot 1D from the quote's explicit previous
-            # baseline, never from a merely matching archive date.
-            prev_available = _snapshot_quote_comparable(
-                inst, quotes.get(inst.id), report_date, obs
-            )
-        else:
-            prev_available = any(
-                d == prev_expected and _finite_number(v)
-                for d, v in hist
-            )
+        prev_available = any(
+            d == prev_expected and _finite_number(v)
+            for d, v in hist
+        )
 
         if (
             obs is None
@@ -303,21 +238,12 @@ def evaluate_quality(
 
         raw_obs_date = obs.local_trade_date or obs.trade_date
         effective_date = raw_obs_date
-        if _is_snapshot_instrument(inst):
-            fresh_date, effective_date = _snapshot_freshness(
-                inst, obs, exp, report_date
-            )
-            is_fresh = (
-                fresh_date
-                and obs.status == DataStatus.OK
-                and obs.value is not None
-            )
-        else:
-            is_fresh = (
-                raw_obs_date == exp
-                and obs.status == DataStatus.OK
-                and obs.value is not None
-            )
+        is_fresh = (
+            raw_obs_date == exp
+            and obs.status == DataStatus.OK
+            and obs.value is not None
+            and _is_daily_close_obs(inst, obs)
+        )
 
         if effective_date is not None and effective_date != exp:
             # Includes both future dates and large-scale stale/old values.
