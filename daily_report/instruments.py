@@ -102,7 +102,7 @@ for _id, _name, _series, _market, _p0 in [
     ("us_y_10y", "美国10年期国债收益率", "DGS10", "US", True),
     ("us_y_30y", "美国30年期国债收益率", "DGS30", "US", False),
 ]:
-    _add(_id, _name, AssetClass.RATES, "rates_govt", _market, _series, PriceType.YIELD_PCT, "%", _market, source_priority=("fred",), is_p0=_p0, is_core=_p0, display_precision=1)
+    _add(_id, _name, AssetClass.RATES, "rates_govt", _market, _series, PriceType.YIELD_PCT, "%", "US_TREASURY", source_priority=("fred",), is_p0=_p0, is_core=_p0, display_precision=1)
 
 _add("us_term_premium_10y", "美国10年期期限溢价(ACM)", AssetClass.RATES, "rates_term_premium", "US", "ACMTP10", PriceType.YIELD_PCT, "%", "US", source_priority=("fred",), display_precision=1, notes="纽约联储ACM 10年期期限溢价")
 
@@ -216,11 +216,7 @@ _add("vix6m", "VIX6M波动率", AssetClass.VOLATILITY, "volatility", "US", "^VIX
 _add("vvix", "VVIX波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^VVIX", PriceType.VOL_INDEX, "点", "US")
 _add("skew", "SKEW偏度指数", AssetClass.VOLATILITY, "volatility", "US", "^SKEW", PriceType.VOL_INDEX, "点", "US")
 _add("vxn", "纳斯达克100波动率VXN", AssetClass.VOLATILITY, "volatility", "US", "^VXN", PriceType.VOL_INDEX, "点", "US")
-_add("vxo", "标普100波动率VXO", AssetClass.VOLATILITY, "volatility", "US", "^VXO", PriceType.VOL_INDEX, "点", "US", computed=True, notes="2021 年已停发")
 _add("vxd", "VXD道指波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^VXD", PriceType.VOL_INDEX, "点", "US")
-_add("vxv", "标普500三个月波动率VXV", AssetClass.VOLATILITY, "volatility", "US", "^VXV", PriceType.VOL_INDEX, "点", "US", computed=True, notes="旧代码，现为 ^VIX3M")
-_add("shortvol", "SHORTVOL反向VIX期货指数", AssetClass.VOLATILITY, "volatility", "US", "^SHORTVOL", PriceType.VOL_INDEX, "点", "US", notes="Cboe SHORTVOL：反向VIX期货指数")
-_add("vin", "VIN近月SPX期权波动率", AssetClass.VOLATILITY, "volatility", "US", "^VIN", PriceType.VOL_INDEX, "点", "US", notes="Cboe VIN：近月SPX期权波动率")
 _add("v2tx", "VSTOXX欧洲波动率指数", AssetClass.VOLATILITY, "volatility", "EU", "^V2TX", PriceType.VOL_INDEX, "点", "EUREX", notes="STOXX VSTOXX（ISIN DE000A0C3QF1）；缺口回退STOXX官网V2TX")
 _add("gvz", "黄金波动率GVZ", AssetClass.VOLATILITY, "volatility", "US", "^GVZ", PriceType.VOL_INDEX, "点", "US")
 _add("ovx", "原油波动率OVX", AssetClass.VOLATILITY, "volatility", "US", "^OVX", PriceType.VOL_INDEX, "点", "US")

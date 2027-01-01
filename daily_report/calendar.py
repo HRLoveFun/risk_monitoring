@@ -19,6 +19,7 @@ MARKET_TIMEZONES: dict[str, str] = {
     "CN": "Asia/Shanghai",
     "HK": "Asia/Hong_Kong",
     "US": "America/New_York",
+    "US_TREASURY": "America/New_York",
     "JP": "Asia/Tokyo",
     "KR": "Asia/Seoul",
     "SG": "Asia/Singapore",
@@ -37,6 +38,7 @@ MARKET_CLOSE_LOCAL: dict[str, time] = {
     "CN": time(15, 0),
     "HK": time(16, 0),
     "US": time(16, 0),
+    "US_TREASURY": time(16, 0),
     "JP": time(15, 30),
     "KR": time(15, 30),
     "SG": time(17, 0),
@@ -254,6 +256,20 @@ def _us_holidays(year: int) -> set[date]:
     }
 
 
+def _us_treasury_holidays(year: int) -> set[date]:
+    """Full closures for DGS observations, per the SIFMA US schedule."""
+    holidays = _us_holidays(year)
+    holidays.add(_nth_weekday(year, 10, 0, 2))  # Columbus Day
+    veterans = date(year, 11, 11)
+    if veterans.weekday() != 5:  # No Friday substitute for a Saturday.
+        holidays.add(_observed(veterans))
+    # Good Friday was a shortened Treasury session only in 2026 within
+    # the supported 2025-27 calendar. The Treasury published all five rates.
+    if year == 2026:
+        holidays.discard(date(2026, 4, 3))
+    return holidays
+
+
 def _uk_holidays(year: int) -> set[date]:
     e = easter_sunday(year)
     xmas = _next_weekday(date(year, 12, 25))
@@ -300,6 +316,8 @@ def is_holiday(market: str, day: date) -> bool:
         return True
     if m == "US":
         return day in _us_holidays(day.year)
+    if m == "US_TREASURY":
+        return day in _us_treasury_holidays(day.year)
     if m == "UK":
         return day in _uk_holidays(day.year)
     if m == "FX":

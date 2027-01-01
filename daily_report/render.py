@@ -168,6 +168,21 @@ _INDEX_COLORS: dict[str, str] = {
 }
 _INDEX_OTHER_COLOR = "#475569"
 _NORMAL_TEXT_COLOR = "#172433"
+# FX instruments already carry the non-USD currency (USD for DXY).
+_CURRENCY_MARKETS = {
+    "USD": "US", "CNY": "CN", "CNH": "CN", "EUR": "EU", "GBP": "UK",
+    "CHF": "EU", "SEK": "EU", "NOK": "EU", "JPY": "JP", "KRW": "KR",
+    "AUD": "AU", "NZD": "NZ", "SGD": "SG", "CAD": "CA",
+}
+
+
+def _market_color(market: str) -> str:
+    region = "EU" if market in ("DE", "FR") else market
+    return _INDEX_COLORS.get(f"equity_{region.lower()}", _INDEX_OTHER_COLOR)
+
+
+def _fx_currency_color(ccy: str) -> str:
+    return _market_color(_CURRENCY_MARKETS.get(ccy.upper(), ""))
 
 
 def esc(v: Any) -> str:
@@ -188,6 +203,10 @@ def _index_color(iid: str) -> str:
         or symbol.upper() == "RSP"
     )
     if not is_index:
+        if inst and inst.asset_class == AssetClass.FX:
+            return _fx_currency_color(inst.currency)
+        if inst and inst.asset_class in (AssetClass.RATES, AssetClass.VOLATILITY):
+            return _market_color(inst.market)
         return _NORMAL_TEXT_COLOR
     if group in _INDEX_COLORS:
         return _INDEX_COLORS[group]
@@ -762,10 +781,6 @@ def _instrument_table(
         first_cell = _instrument_label(data, iid)
         if group:
             first_cell = f"<span class='tag'>{esc(group)}</span>{first_cell}"
-        if iid in ("vxo", "vxv"):
-            note = _attr(inst, "notes", "")
-            rows.append(f"<tr><td>{first_cell}</td><td class='note' colspan='14'>{esc(note)}</td></tr>")
-            continue
         cells = [
             f"<td>{first_cell}</td>",
             f"<td class='num'>{esc(fmt_value(val, precision))}"
@@ -1172,6 +1187,13 @@ def svg_equity_comparison(
     )
 
 
+_YIELD_CURVE_DASH = {
+    "德国": "8 4",
+    "法国": "2 3",
+    "英国": "10 3 2 3",
+}
+
+
 def svg_yield_curves(data: dict[str, Any]) -> str:
     curves = {
         "美国": [("3M", "us_y_3m"), ("2Y", "us_y_2y"), ("5Y", "us_y_5y"), ("10Y", "us_y_10y"), ("30Y", "us_y_30y")],
@@ -1183,7 +1205,6 @@ def svg_yield_curves(data: dict[str, Any]) -> str:
     }
     series = []
     all_tenors = ["3M", "2Y", "5Y", "10Y", "30Y"]
-    colors = {"美国": "#12395c", "中国": "#c62828", "日本": "#7b1fa2", "德国": "#0a7d32", "法国": "#ef6c00", "英国": "#00838f"}
     for country, pairs in curves.items():
         pts = []
         for tenor, iid in pairs:
@@ -1227,14 +1248,21 @@ def svg_yield_curves(data: dict[str, Any]) -> str:
         )
     for si, (country, pts) in enumerate(series):
         coords = " ".join(f"{x_of(t):.1f},{y_of(v):.1f}" for t, v in pts)
-        color = colors.get(country, "#333")
-        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.2"/>')
+        color = _index_color(curves[country][0][1])
+        dash = _YIELD_CURVE_DASH.get(country, "")
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        parts.append(
+            f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.2"{dash_attr}/>'
+        )
         for t, v in pts:
             parts.append(f'<circle cx="{x_of(t):.1f}" cy="{y_of(v):.1f}" r="3.5" fill="{color}"/>')
         lx = left + 10 + (si % 3) * 150
         ly = top + 12 + (si // 3) * 18
-        parts.append(f'<rect x="{lx}" y="{ly - 8}" width="18" height="3" fill="{color}"/>')
-        parts.append(f'<text x="{lx + 23}" y="{ly - 4}" font-size="11" fill="{_SVG_DARK}">{esc(country)}</text>')
+        parts.append(
+            f'<line x1="{lx}" y1="{ly - 5}" x2="{lx + 18}" y2="{ly - 5}" stroke="{color}" '
+            f'stroke-width="2.2"{dash_attr}/>'
+        )
+        parts.append(f'<text x="{lx + 23}" y="{ly - 1}" font-size="11" fill="{color}">{esc(country)}</text>')
     return _svg_finish(parts)
 
 
@@ -1539,7 +1567,7 @@ def svg_fx_strength(strength: dict[str, Any], *, width: int = 920) -> str:
         sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
         bar_w = abs(val) * scale
         x = zero_x if val >= 0 else zero_x - bar_w
-        parts.append(_svg_label_text(label_w - 6, y + 13, y + 26, name, symbol, _SVG_DARK))
+        parts.append(_svg_label_text(label_w - 6, y + 13, y + 26, name, symbol, _fx_currency_color(ccy)))
         parts.append(
             f'<rect x="{x:.1f}" y="{y + 9:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
         )
@@ -1690,7 +1718,7 @@ def svg_volatility(data: dict[str, Any], *, width: int = 920) -> str:
         if _attr(inst, "asset_class", None) != AssetClass.VOLATILITY:
             continue
         iid = str(_attr(inst, "id", ""))
-        if bool(_attr(inst, "computed", False)) or iid in ("vxo", "vxv"):
+        if bool(_attr(inst, "computed", False)):
             continue
         latest, _ = _value(data, iid)
         if latest is None or latest < 0:

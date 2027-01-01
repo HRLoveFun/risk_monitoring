@@ -221,15 +221,19 @@ class FredFetcher:
         self.http = http or HttpClient()
 
     def _fetch_treasury_history(
-        self, series_id: str, errors: list[str]
+        self,
+        series_id: str,
+        errors: list[str],
+        *,
+        as_of: date | None = None,
     ) -> FetchResult | None:
         column = TREASURY_SERIES_COLUMNS.get(series_id)
         if column is None:
             return None
-        current_year = datetime.now(UTC).year
+        anchor_year = (as_of or datetime.now(UTC).date()).year
         merged: dict[date, float] = {}
         urls: list[str] = []
-        for year in (current_year, current_year - 1):
+        for year in (anchor_year, anchor_year - 1):
             url = _TREASURY_URL.format(year=year)
             params = {
                 "type": "daily_treasury_yield_curve",
@@ -249,6 +253,8 @@ class FredFetcher:
                     errors.append(f"treasury{year}:empty")
                     continue
                 for trade_date, value in bars:
+                    if as_of is not None and trade_date > as_of:
+                        continue
                     merged[trade_date] = value
                 urls.append(url)
             except Exception as exc:  # noqa: BLE001
@@ -327,7 +333,7 @@ class FredFetcher:
             return None
 
     def _fetch_free_fred_csv(
-        self, series_id: str, errors: list[str]
+        self, series_id: str, errors: list[str], *, as_of: date | None = None
     ) -> FetchResult | None:
         try:
             resp = self.http.get(_FRED_URL, params={"id": series_id})
@@ -335,6 +341,8 @@ class FredFetcher:
                 errors.append(f"fred:HTTP{resp.status}")
             else:
                 bars = parse_fred_csv(resp.text)
+                if as_of is not None and series_id in FRED_API_TREASURY_SERIES:
+                    bars = [(d, v) for d, v in bars if d <= as_of]
                 if bars:
                     return FetchResult(
                         bars=bars,
@@ -388,48 +396,36 @@ class FredFetcher:
             },
         )
 
-    def _refresh_lagging_api_result(
-        self, api: FetchResult, series_id: str, as_of: date
+    def _refresh_lagging_fred_result(
+        self,
+        primary: FetchResult,
+        series_id: str,
+        as_of: date,
     ) -> FetchResult:
-        latest = api.bars[-1][0]
-        backup_bars: list[tuple[date, float]] = []
-        backup_source = ""
-        backup_provider = ""
-        treasury = self._fetch_treasury_history(series_id, [])
-        if treasury is not None:
-            backup_bars = [
-                (d, v) for d, v in treasury.bars if latest < d <= as_of
-            ]
-            if backup_bars:
-                backup_source = treasury.source
-                backup_provider = str(
-                    (treasury.meta or {}).get("provider") or treasury.source
-                )
-        if not backup_bars:
-            free = self._fetch_free_fred_csv(series_id, [])
-            if free is not None:
-                backup_bars = [
-                    (d, v) for d, v in free.bars if latest < d <= as_of
-                ]
-                if backup_bars:
-                    backup_source = free.source
-                    backup_provider = str(
-                        (free.meta or {}).get("provider") or free.source
-                    )
-        if not backup_bars:
-            return api
-        merged = {d: v for d, v in api.bars}
-        merged.update(backup_bars)
-        meta = dict(api.meta or {})
-        meta["provider"] = backup_provider
-        meta["lag_filled_from"] = backup_source
-        meta["history_source"] = api.source
-        return FetchResult(
-            bars=sorted(merged.items()),
-            source=backup_source,
-            status="ok",
-            meta=meta,
-        )
+        """Append only newer observations, preserving gaps and earlier values."""
+        bars = list(primary.bars)
+        latest_source = primary
+        fallbacks = [self._fetch_treasury_history]
+        if primary.source == "fred_api":
+            fallbacks.append(self._fetch_free_fred_csv)
+        for fetch in fallbacks:
+            latest = bars[-1][0]
+            if latest >= as_of:
+                break
+            result = fetch(series_id, [], as_of=as_of)
+            if result is None:
+                continue
+            new_bars = [(d, v) for d, v in result.bars if latest < d <= as_of]
+            if new_bars:
+                bars.extend(new_bars)
+                latest_source = result
+        if latest_source is primary:
+            return primary
+        meta = dict(primary.meta or {})
+        meta["provider"] = (latest_source.meta or {}).get("provider") or latest_source.source
+        meta["lag_filled_from"] = latest_source.source
+        meta["history_source"] = primary.source
+        return FetchResult(bars=bars, source=latest_source.source, status="ok", meta=meta)
 
     def fetch_history(
         self, series_id: str, *, as_of: date | None = None
@@ -450,13 +446,20 @@ class FredFetcher:
             api = self._fetch_fred_api(series_id, errors, as_of=as_of)
             if api is not None:
                 if as_of is not None and api.bars and api.bars[-1][0] < as_of:
-                    api = self._refresh_lagging_api_result(api, series_id, as_of)
+                    api = self._refresh_lagging_fred_result(api, series_id, as_of)
                 return api
-        free = self._fetch_free_fred_csv(series_id, errors)
+        free = self._fetch_free_fred_csv(series_id, errors, as_of=as_of)
         if free is not None:
+            if (
+                series_id in FRED_API_TREASURY_SERIES
+                and as_of is not None
+                and free.bars
+                and free.bars[-1][0] < as_of
+            ):
+                return self._refresh_lagging_fred_result(free, series_id, as_of)
             return free
         if series_id in TREASURY_SERIES_COLUMNS:
-            fallback = self._fetch_treasury_history(series_id, errors)
+            fallback = self._fetch_treasury_history(series_id, errors, as_of=as_of)
             if fallback is not None:
                 return fallback
         return FetchResult(

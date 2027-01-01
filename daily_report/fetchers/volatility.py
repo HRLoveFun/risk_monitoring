@@ -30,8 +30,6 @@ CBOE_FALLBACK_TICKERS: dict[str, str] = {
     "skew": "SKEW",
     "vxn": "VXN",
     "vxd": "VXD",
-    "shortvol": "SHORTVOL",
-    "vin": "VIN",
     "gvz": "GVZ",
     "ovx": "OVX",
 }
@@ -282,7 +280,7 @@ def volatility_fallback(
 
     V2TX uses the STOXX VSTOXX page.  Other Cboe volatility indices try the
     official Cboe history CSV only when Yahoo lacks the latest or adjacent
-    previous session.  MOVE and computed alias rows are left untouched.
+    previous session.  MOVE is left untouched.
     """
     if inst_id == "v2tx":
         return _v2tx_fallback(result, http=http, as_of=as_of)
