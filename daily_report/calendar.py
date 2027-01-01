@@ -20,6 +20,7 @@ MARKET_TIMEZONES: dict[str, str] = {
     "HK": "Asia/Hong_Kong",
     "US": "America/New_York",
     "US_TREASURY": "America/New_York",
+    "US_MOVE": "America/New_York",
     "JP": "Asia/Tokyo",
     "KR": "Asia/Seoul",
     "SG": "Asia/Singapore",
@@ -39,6 +40,7 @@ MARKET_CLOSE_LOCAL: dict[str, time] = {
     "HK": time(16, 0),
     "US": time(16, 0),
     "US_TREASURY": time(16, 0),
+    "US_MOVE": time(16, 0),
     "JP": time(15, 30),
     "KR": time(15, 30),
     "SG": time(17, 0),
@@ -270,6 +272,14 @@ def _us_treasury_holidays(year: int) -> set[date]:
     return holidays
 
 
+def _us_move_holidays(year: int) -> set[date]:
+    """Observed Yahoo ^MOVE sessions follow joint US equity and bond openings."""
+    closed = _us_holidays(year) | _us_treasury_holidays(year)
+    if year == 2025:
+        closed.add(date(2025, 1, 9))  # National Day of Mourning
+    return closed
+
+
 def _uk_holidays(year: int) -> set[date]:
     e = easter_sunday(year)
     xmas = _next_weekday(date(year, 12, 25))
@@ -318,6 +328,8 @@ def is_holiday(market: str, day: date) -> bool:
         return day in _us_holidays(day.year)
     if m == "US_TREASURY":
         return day in _us_treasury_holidays(day.year)
+    if m == "US_MOVE":
+        return day in _us_move_holidays(day.year)
     if m == "UK":
         return day in _uk_holidays(day.year)
     if m == "FX":
@@ -395,7 +407,7 @@ _ASX_NZX_SHORTENED_DAYS = {
 
 def is_half_day(market: str, day: date) -> bool:
     m = market.upper()
-    if m == "US":
+    if m in ("US", "US_MOVE"):
         return _is_us_early_close(day)
     if m == "UK":
         return _is_uk_early_close(day)
@@ -411,7 +423,7 @@ def is_half_day(market: str, day: date) -> bool:
 def _market_close_local(market: str, local_day: date) -> time:
     if market == "JP" and local_day < _JP_EXTENDED_CLOSE_START:
         return time(15, 0)
-    if market == "US" and _is_us_early_close(local_day):
+    if market in ("US", "US_MOVE") and _is_us_early_close(local_day):
         return time(13, 0)
     if market == "UK" and _is_uk_early_close(local_day):
         return time(12, 30)

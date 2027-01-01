@@ -567,6 +567,10 @@ def _fetch_one(
         result = apply_stoxx_official_backfill(inst_id, result, http=http, as_of=as_of)
     if inst.price_type in (PriceType.FX, PriceType.SPOT):
         result.bars = [(d, v) for d, v in result.bars if is_trading_day("FX", d) and v > 0]
+    if inst_id == "dxy":
+        from daily_report.fetchers.spot import apply_dxy_history_backfill
+
+        result = apply_dxy_history_backfill(result, http=http, as_of=as_of)
     if inst.asset_class == AssetClass.VOLATILITY:
         from daily_report.fetchers.volatility import volatility_fallback
 

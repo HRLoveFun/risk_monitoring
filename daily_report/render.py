@@ -16,7 +16,7 @@ from daily_report.fetchers.news import (
     classify_event_category,
     is_excluded_forum_event,
 )
-from daily_report.instruments import INSTRUMENTS, FUTURES_FAMILIES
+from daily_report.instruments import CFTC_MARKETS, FUTURES_FAMILIES, INSTRUMENTS
 from daily_report.models import AssetClass, PriceType, ReportStatus
 
 # Keep these exact color declarations for regression checks and visual consistency.
@@ -145,13 +145,14 @@ _CORE_ASSET_ROWS: tuple[tuple[str, str, str], ...] = (
     ("债", "us_y_2y", "bp"),
     ("汇", "dxy", "pct"),
     ("汇", "usdcny", "pct"),
-    ("商品", "gold_spot", "pct"),
-    ("商品", "wti", "pct"),
-    ("商品", "brent", "pct"),
+    ("大宗", "gold_spot", "pct"),
+    ("大宗", "wti", "pct"),
+    ("大宗", "brent", "pct"),
     ("BTC", "btc", "pct"),
     ("风险", "vix", "pct"),
     ("风险", "move", "pct"),
 )
+_COMMODITY_COLOR = "#0f766e"
 _INDEX_COLORS: dict[str, str] = {
     "equity_cn": "#b42318",
     "equity_hk": "#c2410c",
@@ -168,6 +169,9 @@ _INDEX_COLORS: dict[str, str] = {
 }
 _INDEX_OTHER_COLOR = "#475569"
 _NORMAL_TEXT_COLOR = "#172433"
+_COMMODITY_LABELS = {"gvz", "ovx", *FUTURES_FAMILIES} | {
+    m["id"] for m in CFTC_MARKETS if m["report_type"] == "disaggregated"
+}
 # FX instruments already carry the non-USD currency (USD for DXY).
 _CURRENCY_MARKETS = {
     "USD": "US", "CNY": "CN", "CNH": "CN", "EUR": "EU", "GBP": "UK",
@@ -203,6 +207,8 @@ def _index_color(iid: str) -> str:
         or symbol.upper() == "RSP"
     )
     if not is_index:
+        if group == "commodity" or key in _COMMODITY_LABELS:
+            return _COMMODITY_COLOR
         if inst and inst.asset_class == AssetClass.FX:
             return _fx_currency_color(inst.currency)
         if inst and inst.asset_class in (AssetClass.RATES, AssetClass.VOLATILITY):
@@ -988,8 +994,12 @@ def _svg_resolve(
         inst = INSTRUMENTS.get(iid)
     resolved_name = name if name not in (None, "") else (_attr(inst, "name_zh", None) or iid or "")
     resolved_symbol = symbol if symbol not in (None, "") else (_attr(inst, "symbol", None) or iid or "")
-    is_index = isinstance(iid, str) and (iid in INSTRUMENTS or iid in ("cftc_spx", "cftc_ndx"))
-    color = _index_color(iid) if is_index else _SVG_DARK
+    has_color = isinstance(iid, str) and (
+        iid in INSTRUMENTS
+        or iid in ("cftc_spx", "cftc_ndx")
+        or iid in _COMMODITY_LABELS
+    )
+    color = _index_color(iid) if has_color else _SVG_DARK
     return str(resolved_name), str(resolved_symbol), color
 
 
@@ -1631,7 +1641,7 @@ def svg_oil_structure(futures: dict[str, Any], *, width: int = 920) -> str:
         futures = {}
     series = []
     months: list[str] = []
-    colors = {"wti": "#12395c", "brent": "#ef6c00"}
+    color = _COMMODITY_COLOR
     labels = {"wti": "WTI原油", "brent": "布伦特原油"}
     for family in ("wti", "brent"):
         spec = futures.get(family) or {}
@@ -1693,21 +1703,25 @@ def svg_oil_structure(futures: dict[str, Any], *, width: int = 920) -> str:
             f'<text x="{x_of(month):.1f}" y="{height - 16}" text-anchor="middle" font-size="10" fill="#40566b">{esc(month)}</text>'
         )
     for si, (family, pts) in enumerate(series):
-        color = colors.get(family, "#12395c")
+        dash_attr = ' stroke-dasharray="7 4"' if family == "brent" else ""
         coords = " ".join(f"{x_of(m):.1f},{y_of(v):.1f}" for m, v in pts)
-        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.2"/>')
+        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.2"{dash_attr}/>')
         for m, v in pts:
             parts.append(f'<circle cx="{x_of(m):.1f}" cy="{y_of(v):.1f}" r="3.5" fill="{color}"/>')
+            anchor = "start" if m == months[0] else "middle"
             parts.append(
-                f'<text x="{x_of(m):.1f}" y="{y_of(v) - 8:.1f}" text-anchor="middle" font-size="9" fill="{color}">{esc(_svg_pos(v))}</text>'
+                f'<text x="{x_of(m):.1f}" y="{y_of(v) - 8:.1f}" text-anchor="{anchor}" font-size="9" fill="{color}">{esc(_svg_pos(v))}</text>'
             )
         family_spec = FUTURES_FAMILIES.get(family) or {}
         legend_name = str(family_spec.get("name_zh") or labels.get(family, family))
         legend_code = str(family_spec.get("root") or "")
         lx = left + 8 + si * 150
-        parts.append(f'<rect x="{lx}" y="14" width="18" height="3" fill="{color}"/>')
         parts.append(
-            _svg_label_text(lx + 23, 16, 28, legend_name, legend_code, _SVG_DARK, anchor="start", name_size=11, code_size=9.5)
+            f'<line x1="{lx}" y1="15.5" x2="{lx + 18}" y2="15.5" stroke="{color}" '
+            f'stroke-width="2.2"{dash_attr}/>'
+        )
+        parts.append(
+            _svg_label_text(lx + 23, 16, 28, legend_name, legend_code, color, anchor="start", name_size=11, code_size=9.5)
         )
     return _svg_finish(parts)
 
@@ -2377,6 +2391,9 @@ def _appendix_quality(data: dict[str, Any]) -> str:
         fill = meta.get("official_backfill")
         if r.get("id") == "eu_stoxx600" and isinstance(fill, dict) and fill.get("dates"):
             cross_txt = f"STOXX 官方收盘补齐 {len(fill['dates'])} 日，核对 {fill.get('overlap_count', 0)} 日"
+        fill = meta.get("dxy_backfill")
+        if r.get("id") == "dxy" and isinstance(fill, dict) and fill.get("dates"):
+            cross_txt = f"新浪 DINIW 补齐 {len(fill['dates'])} 日，缺口前后收盘核对通过"
         rows.append(
             f"<tr><td>{_instrument_label(data, r.get('id') or '', name=r.get('name_zh'))}</td><td>{esc(r.get('asset_class'))}</td>"
             f"<td>{'P0' if r.get('is_p0') else '—'}</td><td>{esc(r.get('source'))}</td>"

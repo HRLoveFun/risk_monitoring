@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import date
+from dataclasses import replace
+from datetime import date, timedelta
 
-from daily_report.calendar import is_trading_day
+from daily_report.calendar import is_trading_day, previous_trading_day
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult
 from daily_report.instruments import INSTRUMENTS
+from daily_report.metrics import shift_months
 from daily_report.models import PriceType
+
+_YAHOO_SOURCES = frozenset({"yahoo", "yahoo_http", "yfinance"})
+_DXY_BACKFILL_TOLERANCE_PCT = 0.25
 
 
 def _symbol(inst_id: str) -> str | None:
@@ -74,3 +79,80 @@ def fetch_spot_history(inst_id: str, *, http: HttpClient, as_of: date) -> FetchR
             },
         },
     )
+
+
+def apply_dxy_history_backfill(
+    primary: FetchResult, *, http: HttpClient, as_of: date
+) -> FetchResult:
+    """Fill internal ^NYICDX gaps only when both adjoining FX closes agree."""
+    if primary.status != "ok" or primary.source not in _YAHOO_SOURCES:
+        return primary
+    yahoo = dict(primary.bars)
+    if as_of not in yahoo or previous_trading_day("FX", as_of) not in yahoo:
+        return primary
+    start = shift_months(as_of, -12)
+    days = sorted(d for d in yahoo if d <= as_of and is_trading_day("FX", d))
+    gaps = []
+    for left, right in zip(days, days[1:]):
+        if right <= start or (right - left).days == 1:
+            continue
+        missing = []
+        day = max(left + timedelta(days=1), start)
+        while day < right:
+            if is_trading_day("FX", day):
+                missing.append(day)
+            day += timedelta(days=1)
+        if missing:
+            gaps.append((left, right, missing))
+    if not gaps:
+        return primary
+
+    try:
+        spot = fetch_spot_history("dxy", http=http, as_of=as_of)
+    except (ValueError, RuntimeError, OSError):
+        return primary
+    if not spot or spot.status != "ok" or spot.meta.get("symbol") != "DINIW":
+        return primary
+    sina = dict(spot.bars)  # Dates, positive prices and OHLC checked by fetch_spot_history.
+
+    def check(d: date) -> dict:
+        diff = None
+        if d in sina and 0 < yahoo[d] < math.inf:
+            diff = abs(sina[d] / yahoo[d] - 1.0) * 100.0
+        return {"date": d.isoformat(), "diff_pct": diff,
+                "ok": diff is not None and diff <= _DXY_BACKFILL_TOLERANCE_PCT}
+
+    checks = []
+    fills = {}
+    for left, right, missing in gaps:
+        before, after = check(left), check(right)
+        accepted = before["ok"] and after["ok"]
+        if accepted:
+            fills.update((d, sina[d]) for d in missing if d in sina)
+        checks.append({
+            "gap_start": missing[0].isoformat(), "gap_end": missing[-1].isoformat(),
+            "left": before, "right": after, "accepted": accepted,
+        })
+    if not fills:
+        return primary
+
+    meta = dict(primary.meta)
+    ranges = dict(meta.get("daily_high_low") or {})
+    for d in fills:
+        key = d.isoformat()
+        if key in spot.meta.get("daily_high_low", {}):
+            ranges.setdefault(key, spot.meta["daily_high_low"][key])
+    if ranges:
+        meta["daily_high_low"] = ranges
+    meta["dxy_backfill"] = {
+        "source": spot.source, "symbol": "DINIW",
+        "dates": [d.isoformat() for d in fills],
+        "remaining_missing_dates": [
+            d.isoformat() for _, _, missing in gaps for d in missing if d not in fills
+        ],
+        "tolerance_pct": _DXY_BACKFILL_TOLERANCE_PCT,
+        "max_diff_pct": max(c[k]["diff_pct"] for c in checks for k in ("left", "right")
+                            if c[k]["diff_pct"] is not None),
+        "checks": checks,
+    }
+    return replace(primary, bars=sorted((yahoo | fills).items()), meta=meta)

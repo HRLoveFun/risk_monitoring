@@ -220,7 +220,7 @@ _add("vxd", "VXD道指波动率指数", AssetClass.VOLATILITY, "volatility", "US
 _add("v2tx", "VSTOXX欧洲波动率指数", AssetClass.VOLATILITY, "volatility", "EU", "^V2TX", PriceType.VOL_INDEX, "点", "EUREX", notes="STOXX VSTOXX（ISIN DE000A0C3QF1）；缺口回退STOXX官网V2TX")
 _add("gvz", "黄金波动率GVZ", AssetClass.VOLATILITY, "volatility", "US", "^GVZ", PriceType.VOL_INDEX, "点", "US")
 _add("ovx", "原油波动率OVX", AssetClass.VOLATILITY, "volatility", "US", "^OVX", PriceType.VOL_INDEX, "点", "US")
-_add("move", "MOVE债券波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^MOVE", PriceType.VOL_INDEX, "点", "US", is_p0=True, is_core=True)
+_add("move", "MOVE债券波动率指数", AssetClass.VOLATILITY, "volatility", "US", "^MOVE", PriceType.VOL_INDEX, "点", "US_MOVE", is_p0=True, is_core=True)
 
 # ---------------------------------------------------------------------------
 # Futures contract families (actual contracts / continuous)
