@@ -148,7 +148,7 @@ _CORE_ASSET_ROWS: tuple[tuple[str, str, str], ...] = (
     ("大宗", "gold_spot", "pct"),
     ("大宗", "wti", "pct"),
     ("大宗", "brent", "pct"),
-    ("BTC", "btc", "pct"),
+    ("大宗", "btc", "pct"),
     ("风险", "vix", "pct"),
     ("风险", "move", "pct"),
 )
@@ -169,7 +169,7 @@ _INDEX_COLORS: dict[str, str] = {
 }
 _INDEX_OTHER_COLOR = "#475569"
 _NORMAL_TEXT_COLOR = "#172433"
-_COMMODITY_LABELS = {"gvz", "ovx", *FUTURES_FAMILIES} | {
+_COMMODITY_LABELS = {"btc", "gvz", "ovx", *FUTURES_FAMILIES} | {
     m["id"] for m in CFTC_MARKETS if m["report_type"] == "disaggregated"
 }
 # FX instruments already carry the non-USD currency (USD for DXY).

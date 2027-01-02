@@ -32,6 +32,8 @@ MARKET_TIMEZONES: dict[str, str] = {
     "EU": "Europe/Brussels",
     "SXXP": "Europe/Brussels",
     "EUREX": "Europe/Brussels",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
     "GLOBAL": "UTC",
 }
 
@@ -52,6 +54,8 @@ MARKET_CLOSE_LOCAL: dict[str, time] = {
     "EU": time(17, 30),
     "SXXP": time(17, 30),
     "EUREX": time(17, 30),
+    "DE": time(17, 30),
+    "FR": time(17, 30),
 }
 
 # TSE extended its cash session close from 15:00 to 15:30 on 2024-11-05.
@@ -320,6 +324,19 @@ def _eurex_holidays(year: int) -> set[date]:
     return _eu_holidays(year) | {date(year, 12, 24), date(year, 12, 31)}
 
 
+def _govt_yield_holiday(market: str, day: date) -> bool:
+    """Observation dates for German BBSSY and French TEC yields only."""
+    if day in _eu_holidays(day.year):
+        return True
+    # Frankfurt does not trade on either eve. CNO TEC adopted the same
+    # exclusions on 2026-07-26 (Euronext CNO TEC rulebook, pp. 6 and 10).
+    if market == "DE" or day >= date(2026, 7, 26):
+        return day.month == 12 and day.day in (24, 31)
+    # Banque de France's 2025-12-29 bulletin reports no 24 Dec fixing.
+    # The 31 Dec 2025 fixing is valid and is needed for YTD.
+    return day == date(2025, 12, 24)
+
+
 def is_holiday(market: str, day: date) -> bool:
     m = market.upper()
     if day.weekday() >= 5:
@@ -340,6 +357,8 @@ def is_holiday(market: str, day: date) -> bool:
         return day in _sxxp_holidays(day.year)
     if m == "EUREX":
         return day in _eurex_holidays(day.year)
+    if m in ("DE", "FR"):
+        return _govt_yield_holiday(m, day)
     table = _HOLIDAYS.get(m)
     if table is not None:
         return day in table
