@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from daily_report.calendar import (
+    JGB_INSTRUMENT_IDS,
     is_half_day,
     is_holiday,
     is_trading_day,
@@ -19,6 +20,7 @@ from daily_report.calendar import (
     previous_trading_day,
     schedule_times_utc,
 )
+from daily_report.comparison import load_charts
 from daily_report.config import Settings
 from daily_report.fetchers.news import (
     associate_events_with_close,
@@ -439,7 +441,7 @@ def _instrument_validity(
         return None
     if not _is_daily_close_obs(inst, obs):
         return None
-    expected = expected_session_date(inst, report_date)
+    expected = expected_session_date(inst, report_date, obs)
     if obs is None or obs.value is None or not _finite_number(obs.value):
         return None
     if obs.status != DataStatus.OK:
@@ -603,8 +605,8 @@ def compute_term_spreads(
             out.append({"label": label, "long_id": a_id, "short_id": b_id, "available": False, "status": "unknown_instrument"})
             continue
         cal = _metric_calendar(inst_a)
-        expected_a = expected_session_date(inst_a, report_date)
-        expected_b = expected_session_date(inst_b, report_date)
+        expected_a = expected_session_date(inst_a, report_date, (observations or {}).get(a_id))
+        expected_b = expected_session_date(inst_b, report_date, (observations or {}).get(b_id))
         series_a: list[tuple[date, float]] = []
         series_b: list[tuple[date, float]] = []
         invalid_reason = None
@@ -647,6 +649,8 @@ def compute_term_spreads(
                     for d, v in histories.get(b_id, [])
                     if d <= expected_b and _finite_number(v)
                 )
+        if a_id in JGB_INSTRUMENT_IDS and expected_a != expected_b:
+            invalid_reason = "unaligned_jgb_sessions"
         if invalid_reason is not None:
             sp = {"available": False, "status": invalid_reason}
         else:
@@ -1276,7 +1280,7 @@ def build_report_data(
         if _requires_daily_close(inst) and not _is_daily_close_obs(inst, obs):
             report_histories[inst.id] = []
             continue
-        expected = expected_session_date(inst, report_date)
+        expected = expected_session_date(inst, report_date, obs)
         report_histories[inst.id] = [
             (d, float(v))
             for d, v in histories.get(inst.id, [])
@@ -1321,6 +1325,7 @@ def build_report_data(
         "macro": macro,
         "follow_up": follow_up,
         "source_rows": source_rows,
+        "comparison_charts": load_charts(settings.data_dir if settings else None),
         "charts": _charts_data(
             metrics,
             usable_histories,

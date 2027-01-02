@@ -14,10 +14,16 @@ import math
 import re
 import threading
 import weakref
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 
-from daily_report.calendar import is_trading_day, market_timezone, previous_trading_day
+from daily_report.calendar import (
+    is_trading_day,
+    jgb_available_session,
+    jgb_release_utc as _mof_jgb_release_utc,
+    last_trading_day,
+    jgb_report_cutoff,
+)
 from daily_report.fetchers.fred import FredFetcher
 from daily_report.fetchers.http import HttpClient
 from daily_report.fetchers.yahoo import FetchResult, YahooFetcher
@@ -298,17 +304,6 @@ def parse_bis_cbpol_csv(text: str) -> list[tuple[date, float]]:
     return sorted(out.items())
 
 
-def _mof_jgb_release_utc(trading_day: date) -> datetime:
-    """MOF publishes a JGB trading day's rates at 09:30 Tokyo next JP business day."""
-    release_day = trading_day + timedelta(days=1)
-    while not is_trading_day("JP", release_day):
-        release_day += timedelta(days=1)
-    release_local = datetime.combine(
-        release_day, time(9, 30), tzinfo=market_timezone("JP")
-    )
-    return release_local.astimezone(timezone.utc)
-
-
 def parse_mof_jgb_csv(text: str, tenor: str) -> list[tuple[date, float]]:
     """Parse Japan MOF JGB interest-rate CSV for one exact tenor column."""
     rows = csv.reader(io.StringIO((text or "").lstrip("\ufeff")))
@@ -326,9 +321,14 @@ def parse_mof_jgb_csv(text: str, tenor: str) -> list[tuple[date, float]]:
             continue
         if tenor_idx is None or date_idx is None or len(cleaned) <= max(tenor_idx, date_idx):
             continue
-        d = _parse_date(cleaned[date_idx])
+        raw_date = cleaned[date_idx]
+        if not re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", raw_date):
+            continue
+        d = _parse_date(raw_date)
+        if d is None or d.weekday() >= 5:
+            continue
         v = _parse_float(cleaned[tenor_idx])
-        if d is not None and v is not None:
+        if v is not None and math.isfinite(v):
             out[d] = v
     return sorted(out.items())
 
@@ -676,26 +676,20 @@ class GlobalRatesFetcher:
 
     def _fetch_mof(self, series_id: str) -> FetchResult:
         tenor = self.MOF_SERIES[series_id]
-        try:
-            resp = self.http.get(self.MOF_JGB_URL, headers={"Accept": "text/csv"})
-            if resp.status != 200:
-                return FetchResult(bars=[], source="mof", status="not_available", error=f"HTTP{resp.status}")
-            bars = parse_mof_jgb_csv(resp.text, tenor)
-            if not bars:
-                return FetchResult(bars=[], source="mof", status="not_available", error="empty/unrecognized payload")
-            return FetchResult(
-                bars=bars, source="mof", status="ok",
-                meta={"series": series_id, "tenor": tenor, "url": self.MOF_JGB_URL},
-            )
-        except Exception as exc:  # noqa: BLE001
-            return FetchResult(bars=[], source="mof", status="not_available", error=type(exc).__name__)
+        bars, err = self._mof_csv_bars(self.MOF_JGB_URL, tenor)
+        if err:
+            return FetchResult(bars=[], source="mof", status="not_available", error=err)
+        return FetchResult(
+            bars=bars, source="mof", status="ok",
+            meta={"series": series_id, "tenor": tenor, "url": self.MOF_JGB_URL},
+        )
 
     def _mof_csv_bars(
-        self, url: str, tenor: str
+        self, url: str, tenor: str, session: date | None = None
     ) -> tuple[list[tuple[date, float]], str | None]:
         try:
             resp = _cached_http_get(
-                self.http, ("jgb_mof_csv", url), url, headers={"Accept": "text/csv"}
+                self.http, ("jgb_mof_csv", url, session), url, headers={"Accept": "text/csv"}
             )
             if resp.status != 200:
                 return [], f"HTTP{resp.status}"
@@ -714,101 +708,82 @@ class GlobalRatesFetcher:
         cutoff_utc: datetime | None = None,
     ) -> FetchResult:
         tenor = self.MOF_SERIES[series_id]
-        # MOF releases a JP trading day's rates at 09:30 Tokyo (08:30 Beijing)
-        # on the next Japanese business day. Include as_of only when that
-        # release has passed by the report's 09:10 Beijing freeze cutoff;
-        # without a cutoff keep the conservative legacy lag.
-        prev = previous_trading_day("JP", as_of)
-        if cutoff_utc is None:
-            cap = prev
-        else:
-            cutoff = (
-                cutoff_utc.replace(tzinfo=timezone.utc)
-                if cutoff_utc.tzinfo is None
-                else cutoff_utc.astimezone(timezone.utc)
-            )
-            if is_trading_day("JP", as_of) and _mof_jgb_release_utc(as_of) <= cutoff:
-                cap = as_of
-            else:
-                cap = prev
+        # A date-only replay uses that morning's freeze, including MoF closures.
+        cutoff = cutoff_utc if cutoff_utc is not None else jgb_report_cutoff(as_of)
+        cap = min(last_trading_day("JP", as_of), jgb_available_session(cutoff))
         start = cap - timedelta(days=self.JGB_LOOKBACK_DAYS)
-        base = {
-            "series": series_id, "tenor": tenor,
+        urls = (self.MOF_JGB_HISTORY_URL, self.MOF_JGB_URL)
+        meta = {
+            "series": series_id, "tenor": tenor, "unit": "percent", "urls": list(urls),
             "from": start.isoformat(), "to": cap.isoformat(),
+            "due_at_utc": _mof_jgb_release_utc(cap).isoformat(),
         }
-        pipe_bars: list[tuple[date, float]] = []
-        reason = ""
-        try:
-            resp = self.http.post_json(
-                self.PIPEWORX_JGB_URL,
-                {"tenor": tenor, "from": start.isoformat(), "to": cap.isoformat(), "limit": 500},
-            )
-            payload = resp.json() if resp.status == 200 else None
-            if not (
-                isinstance(payload, dict) and payload.get("found") is True
-                and payload.get("tenor") == tenor and payload.get("unit") == "percent"
-                and payload.get("truncated") is False and isinstance(payload.get("rows"), list)
-            ):
-                raise ValueError("invalid JGB response")
-            data_date = _parse_date(payload.get("data_as_of"))
-            if data_date is None:
-                raise ValueError("missing JGB date")
-            vals = {}
-            for rec in payload["rows"]:
-                if not isinstance(rec, dict) or isinstance(rec.get("yield_pct"), bool):
-                    continue
-                d = _parse_date(rec.get("date"))
-                value = _parse_float(rec.get("yield_pct"))
-                if d and start <= d <= min(cap, data_date) and value is not None and math.isfinite(value):
-                    vals[d] = value
-            pipe_bars = sorted(vals.items())
-            if cap in vals and len(vals) >= 220 and pipe_bars[0][0] <= cap - timedelta(days=365):
-                return FetchResult(
-                    bars=pipe_bars, source="pipeworx", status="ok",
-                    meta={**base, "unit": "percent", "url": self.PIPEWORX_JGB_URL,
-                          "primary_source": "pipeworx", "data_as_of": data_date.isoformat()},
-                )
-            reason = "lagging" if cap not in vals else "insufficient_history"
-        except Exception as exc:  # noqa: BLE001
-            reason = type(exc).__name__
-
+        # The official archive ends at the prior month. The current file wins
+        # on overlaps. Share both downloads across the three maturities.
         official: dict[date, float] = {}
-        errors: list[str] = []
-        for url in (self.MOF_JGB_HISTORY_URL, self.MOF_JGB_URL):
-            rows, err = self._mof_csv_bars(url, tenor)
-            if err:
-                errors.append(err)
-            for d, v in rows:
-                if math.isfinite(v) and start <= d <= cap:
-                    official[d] = v
-        if not official:
-            if pipe_bars:
-                return FetchResult(
-                    bars=pipe_bars, source="pipeworx", status="ok",
-                    meta={
-                        **base, "unit": "percent",
-                        "url": self.PIPEWORX_JGB_URL,
-                        "primary_source": "pipeworx",
-                        "fallback_failed": True, "fallback_reason": reason,
-                    },
-                )
-            return FetchResult(
-                bars=[], source="mof", status="not_available",
-                error=f"pipeworx:{reason};mof:{','.join(errors) or 'empty'}",
-                meta={**base, "primary_source": "mof"},
+        errors = []
+        for url in urls:
+            rows, error = self._mof_csv_bars(url, tenor, cap)
+            if error:
+                errors.append(error)
+            official.update((d, v) for d, v in rows if start <= d <= cap and is_trading_day("JP", d))
+
+        days = (start + timedelta(days=i) for i in range((cap - start).days + 1))
+        missing = {d for d in days if is_trading_day("JP", d) and d not in official}
+        supplement = {}
+        if missing:
+            meta["fallback_reason"] = (
+                "unavailable" if not official else "lagging" if cap in missing else "gaps"
             )
-        merged = dict(pipe_bars)
-        merged.update(official)
-        provider = "mof" if max(merged) in official else "pipeworx"
-        return FetchResult(
-            bars=sorted(merged.items()), source=provider, status="ok",
-            meta={
-                **base, "url": self.MOF_JGB_URL if provider == "mof" else self.PIPEWORX_JGB_URL,
-                "urls": [self.MOF_JGB_HISTORY_URL, self.MOF_JGB_URL],
-                "primary_source": provider, "fallback": "mof", "unit": "percent",
-                "fallback_reason": reason,
-            },
+            try:
+                supplement = self._pipeworx_jgb(tenor, start, cap, missing)
+            except Exception as exc:  # noqa: BLE001 - optional network fallback
+                meta["fallback_error"] = type(exc).__name__
+        if supplement:
+            meta["fallback"] = "pipeworx"
+            meta["supplement_dates"] = sorted(d.isoformat() for d in supplement)
+        merged = {**supplement, **official}
+        if not merged:
+            return FetchResult(
+                bars=[], source="mof", status="not_available", meta={**meta, "primary_source": "mof"},
+                error=f"mof:{','.join(errors) or 'empty'};pipeworx:{meta.get('fallback_error', 'empty')}",
+            )
+        latest = max(merged)
+        provider = "mof" if latest in official else "pipeworx"
+        meta.update(
+            primary_source=provider, latest_date=latest.isoformat(),
+            lag_days=(cap - latest).days, missing_sessions=len(missing) - len(supplement),
+            url=self.MOF_JGB_URL if provider == "mof" else self.PIPEWORX_JGB_URL,
         )
+        return FetchResult(bars=sorted(merged.items()), source=provider, status="ok", meta=meta)
+
+    def _pipeworx_jgb(
+        self, tenor: str, start: date, cap: date, missing: set[date],
+    ) -> dict[date, float]:
+        """Only fill genuine gaps with daily observations from the same MoF curve."""
+        resp = self.http.post_json(
+            self.PIPEWORX_JGB_URL,
+            {"tenor": tenor, "from": start.isoformat(), "to": cap.isoformat(), "limit": 500},
+        )
+        payload = resp.json() if resp.status == 200 else None
+        if not (
+            isinstance(payload, dict) and payload.get("found") is True
+            and payload.get("tenor") == tenor and payload.get("unit") == "percent"
+            and payload.get("truncated") is False and isinstance(payload.get("rows"), list)
+        ):
+            raise ValueError("invalid JGB response")
+        data_date = _parse_date(payload.get("data_as_of"))
+        if data_date is None:
+            raise ValueError("missing JGB date")
+        bars = {}
+        for rec in payload["rows"]:
+            if not isinstance(rec, dict) or isinstance(rec.get("yield_pct"), bool):
+                continue
+            d = _parse_date(rec.get("date"))
+            value = _parse_float(rec.get("yield_pct"))
+            if d in missing and d <= data_date and value is not None and math.isfinite(value):
+                bars[d] = value
+        return bars
 
     def _fetch_bundesbank(self, series_id: str) -> FetchResult:
         series = self.BUNDESBANK_SERIES[series_id]
@@ -880,6 +855,8 @@ class GlobalRatesFetcher:
         if key in self.BIS_SYMBOLS:
             return self._fetch_bis(key)
         if key in self.MOF_SERIES:
+            if as_of is None and cutoff_utc is not None:
+                as_of = jgb_available_session(cutoff_utc)
             if as_of is not None:
                 return self._fetch_jgb(key, as_of, cutoff_utc=cutoff_utc)
             return self._fetch_mof(key)

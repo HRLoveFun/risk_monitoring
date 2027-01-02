@@ -382,6 +382,48 @@ def previous_trading_day(market: str, day: date) -> date:
     return last_trading_day(market, day - timedelta(days=1))
 
 
+# JGB benchmark yields for these instruments follow the MOF release calendar.
+JGB_INSTRUMENT_IDS: frozenset[str] = frozenset({"jp_y_2y", "jp_y_10y", "jp_y_30y"})
+_JGB_RELEASE_LOCAL_TIME = time(9, 30)
+
+
+def _jgb_publication_day(day: date) -> bool:
+    # Japan's government offices close Dec 29–Jan 3. Dec 29/30 can still
+    # be bond trading days, so never remove them from the observation calendar.
+    return is_trading_day("JP", day) and not (
+        (day.month == 12 and day.day >= 29) or (day.month == 1 and day.day <= 3)
+    )
+
+
+def jgb_release_utc(trading_day: date) -> datetime:
+    """Nominal MoF release, 09:30 Tokyo on the next government business day."""
+    day = trading_day + timedelta(days=1)
+    while not _jgb_publication_day(day):
+        day += timedelta(days=1)
+    return datetime.combine(day, _JGB_RELEASE_LOCAL_TIME, market_timezone("JP")).astimezone(UTC)
+
+
+def jgb_report_cutoff(report_date: date, collected_utc: datetime | None = None) -> datetime:
+    """Use the earlier of the actual collection and the original report freeze."""
+    freeze = schedule_times_utc(report_date)["freeze"]
+    if collected_utc is None:
+        return freeze
+    if collected_utc.tzinfo is None:
+        collected_utc = collected_utc.replace(tzinfo=UTC)
+    return min(collected_utc.astimezone(UTC), freeze)
+
+
+def jgb_available_session(cutoff_utc: datetime) -> date:
+    """Latest benchmark date due at cutoff. The source must still supply it."""
+    if cutoff_utc.tzinfo is None:
+        cutoff_utc = cutoff_utc.replace(tzinfo=UTC)
+    local = cutoff_utc.astimezone(market_timezone("JP"))
+    day = local.date() - timedelta(days=int(local.time() < _JGB_RELEASE_LOCAL_TIME))
+    while not _jgb_publication_day(day):
+        day -= timedelta(days=1)
+    return previous_trading_day("JP", day)
+
+
 def market_date_for_report(report_date: date) -> date:
     """Previous GLOBAL business day for a Beijing delivery business date."""
     return previous_trading_day("GLOBAL", report_date)

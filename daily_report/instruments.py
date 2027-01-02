@@ -107,9 +107,9 @@ for _id, _name, _series, _market, _p0 in [
 _add("us_term_premium_10y", "美国10年期期限溢价(ACM)", AssetClass.RATES, "rates_term_premium", "US", "ACMTP10", PriceType.YIELD_PCT, "%", "US", source_priority=("fred",), display_precision=1, notes="纽约联储ACM 10年期期限溢价")
 
 for _id, _name, _series, _market, _p0, _notes in [
-    ("jp_y_10y", "日本10年期国债收益率", "JP10Y", "JP", True, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
-    ("jp_y_2y", "日本2年期国债收益率", "JP2Y", "JP", False, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
-    ("jp_y_30y", "日本30年期国债收益率", "JP30Y", "JP", False, "日本财务省JGB日频（Pipeworx / 财务省CSV）"),
+    ("jp_y_10y", "日本10年期国债收益率", "JP10Y", "JP", True, "日本财务省JGB日频（财务省CSV优先，Pipeworx补缺）"),
+    ("jp_y_2y", "日本2年期国债收益率", "JP2Y", "JP", False, "日本财务省JGB日频（财务省CSV优先，Pipeworx补缺）"),
+    ("jp_y_30y", "日本30年期国债收益率", "JP30Y", "JP", False, "日本财务省JGB日频（财务省CSV优先，Pipeworx补缺）"),
     ("de_y_10y", "德国10年期国债收益率", "DE10Y", "DE", True, "德国央行BBSSY日频"),
     ("de_y_2y", "德国2年期国债收益率", "DE2Y", "DE", False, "德国央行BBSSY日频"),
     ("de_y_30y", "德国30年期国债收益率", "DE30Y", "DE", False, "德国央行BBSSY日频"),

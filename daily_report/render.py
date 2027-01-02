@@ -10,7 +10,16 @@ import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from daily_report.calendar import market_date_for_report, to_beijing
+from daily_report.calendar import (
+    JGB_INSTRUMENT_IDS,
+    jgb_available_session,
+    jgb_release_utc,
+    jgb_report_cutoff,
+    market_date_for_report,
+    previous_trading_day,
+    to_beijing,
+)
+from daily_report.comparison import FIELD_LABELS
 from daily_report.fetchers.news import (
     EVENT_CATEGORIES,
     classify_event_category,
@@ -67,9 +76,11 @@ nav.toc a{display:inline-block;margin:3px 12px 3px 0;color:var(--accent);text-de
 nav.toc a:hover{text-decoration:underline}
 .chart{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:12px 0;overflow-x:auto}
 .chart svg{max-width:100%;height:auto;display:block}
-.trend-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.chart .trend-grid svg{width:100%;min-width:0;break-inside:avoid}
-@media screen and (max-width:900px){.trend-grid{grid-template-columns:1fr}}
+.chart.comparison svg{max-width:none}
+.trend-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.chart .trend-grid svg{width:100%;min-width:0;max-width:520px;margin:0 auto;break-inside:avoid}
+@media screen and (max-width:1100px){.trend-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media screen and (max-width:680px){.trend-grid{grid-template-columns:1fr}}
 .chart-title{font-size:13px;font-weight:600;margin:0 0 4px;color:var(--navy)}
 .chart-note{color:var(--muted);font-size:12px;margin-top:4px}
 .note{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
@@ -850,8 +861,8 @@ def _instrument_table(
         f"<tr><th>{first_header}</th><th class='num'>最新</th><th class='num'>1D</th>"
         "<th class='num'>WTD</th><th class='num'>MTD</th><th class='num'>QTD</th>"
         "<th class='num'>YTD</th><th class='num'>5D</th><th class='num'>20D</th>"
-        "<th class='num'>1Y</th><th class='num'>近一年高</th><th class='num'>近一年低</th>"
-        "<th class='num'>区间位置</th><th class='num'>距高回撤</th><th class='num'>距低上涨</th></tr>"
+        "<th class='num'>1Y</th><th class='num'>一年高点</th><th class='num'>一年低点</th>"
+        "<th class='num'>一年位置</th><th class='num'>距高回撤</th><th class='num'>距低上涨</th></tr>"
     )
     return (
         "<div class='table-scroll equity-main-table'><table><thead>"
@@ -1029,117 +1040,141 @@ def _svg_label_text(
 
 def _svg_comparison_chart(
     rows: list[dict[str, Any]],
+    columns: list[tuple[str, str, str]],
     *,
-    left_title: str,
-    right_title: str,
     aria: str,
     width: int = 1120,
 ) -> str:
-    label_w = _svg_label_w([(row["name"], row["symbol"]) for row in rows])
-    has_latest = any(row.get("latest_text") not in (None, "") for row in rows)
-    latest_w = 72 if has_latest else 0
-    lval_w = 78
-    rval_w = 64
-    gap = 22
-    pad = 8
-    plot_left = label_w + 6 + latest_w
-    min_left_plot, min_right_plot = 160, 200
-    svg_w = max(int(width), plot_left + min_left_plot + lval_w + gap + min_right_plot + rval_w + pad)
-    remaining = svg_w - (plot_left + lval_w + gap + rval_w + pad)
-    left_plot_w = max(min_left_plot, int(remaining * 0.44))
-    right_plot_w = max(min_right_plot, remaining - left_plot_w)
-    left_x0 = plot_left
-    left_x1 = left_x0 + left_plot_w
-    left_val_right = left_x1 + lval_w
-    right_x0 = left_val_right + gap
-    right_x1 = right_x0 + right_plot_w
-    right_val_right = right_x1 + rval_w
-    row_h = 38
-    top = 26
-    rows_bottom = top + len(rows) * row_h
-    height = rows_bottom + 24
-    zero_x = (left_x0 + left_x1) / 2
-    max_abs = max(
-        (abs(row["value"]) for row in rows if row.get("value") is not None),
-        default=0.0,
-    ) or 1.0
-    scale = (left_plot_w / 2) / max_abs
-    parts = [_svg_open(svg_w, height, aria)]
-    title_y = 16
-    parts.append(
-        f'<text x="{(left_x0 + left_x1) / 2:.1f}" y="{title_y}" text-anchor="middle" font-size="13" '
-        f'font-weight="600" fill="{_SVG_DARK}">{esc(left_title)}</text>'
-    )
-    if has_latest:
+    """Draw ordered columns with independent scales and a shared label axis."""
+    if not rows or not columns:
+        return "<div class='note'>暂无可用的对比数据。</div>"
+    label_w = _svg_label_w([(r["name"], r["symbol"]) for r in rows])
+    # Reserve a separate value gutter per column. Wide charts scroll as a unit.
+    cell = max(308, (width - label_w) // len(columns))
+    plot = cell - 100
+    top, row_h = 28, 38
+    bottom = top + len(rows) * row_h
+    height = bottom + (24 if any(k == "position" for _, _, k in columns) else 6)
+    parts = [_svg_open(label_w + cell * len(columns), height, aria)]
+    for j, (_, title, _) in enumerate(columns):
+        center = label_w + cell * j + 10 + plot / 2
         parts.append(
-            f'<text x="{plot_left - 8:.1f}" y="{title_y}" text-anchor="end" font-size="12" '
-            f'font-weight="600" fill="{_SVG_MUTED}">{esc("最新")}</text>'
+            f'<text x="{center:.1f}" y="16" text-anchor="middle" font-size="13" '
+            f'font-weight="600" fill="{_SVG_DARK}">{esc(title)}</text>'
         )
-    parts.append(
-        f'<text x="{(right_x0 + right_x1) / 2:.1f}" y="{title_y}" text-anchor="middle" font-size="13" '
-        f'font-weight="600" fill="{_SVG_DARK}">{esc(right_title)}</text>'
-    )
-    parts.append(
-        f'<line x1="{zero_x:.1f}" y1="{top - 4}" x2="{zero_x:.1f}" y2="{rows_bottom}" stroke="{_SVG_ZERO}" stroke-width="1"/>'
-    )
-    for x_frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        x = right_x0 + x_frac * right_plot_w
+    scales = {}
+    for j, (key, _, kind) in enumerate(columns):
+        left = label_w + cell * j + 10
+        if kind == "position":
+            for frac in (0, 0.25, 0.5, 0.75, 1):
+                x = left + frac * plot
+                parts.append(
+                    f'<line x1="{x:.1f}" y1="{top - 2}" x2="{x:.1f}" y2="{bottom}" stroke="{_SVG_GRID}"/>'
+                    f'<text x="{x:.1f}" y="{bottom + 16}" text-anchor="middle" font-size="10" '
+                    f'fill="{_SVG_MUTED}">{esc(_svg_pct(frac * 100))}</text>'
+                )
+            continue
+        max_abs = max((abs(r.get(key) or 0) for r in rows), default=0) or 1
+        # Positive levels are drawn from the left. Changes always center on zero.
+        positive = kind == "level" and all((r.get(key) or 0) >= 0 for r in rows)
+        zero = left if positive else left + plot / 2
+        scales[key] = (zero, (left + plot - zero) / max_abs)
         parts.append(
-            f'<line x1="{x:.1f}" y1="{top - 2}" x2="{x:.1f}" y2="{rows_bottom}" stroke="{_SVG_GRID}" stroke-width="1"/>'
-        )
-        parts.append(
-            f'<text x="{x:.1f}" y="{rows_bottom + 16:.1f}" text-anchor="middle" font-size="10" '
-            f'fill="{_SVG_MUTED}">{esc(_svg_pct(x_frac * 100))}</text>'
+            f'<line x1="{zero:.1f}" y1="{top - 4}" x2="{zero:.1f}" y2="{bottom}" stroke="{_SVG_ZERO}"/>'
         )
     for i, row in enumerate(rows):
         y = top + i * row_h
         cy = y + row_h / 2
-        name, symbol, color = row["name"], row["symbol"], row["color"]
-        val = row.get("value")
-        parts.append(_svg_label_text(label_w - 6, y + 15, y + 28, name, symbol, color))
-        if has_latest:
-            latest_txt = row.get("latest_text")
+        parts.append(_svg_label_text(label_w - 6, y + 15, y + 28, row["name"], row["symbol"], row["color"]))
+        for j, (key, _, kind) in enumerate(columns):
+            left = label_w + cell * j + 10
+            value = row.get(key)
+            color, text = _SVG_MUTED, "—"
+            if kind == "position":
+                parts.append(
+                    f'<line x1="{left}" y1="{cy}" x2="{left + plot}" y2="{cy}" stroke="{_SVG_GRID}" stroke-width="4"/>'
+                )
+                if value is not None:
+                    frac = min(1, max(0, value))
+                    color = "#12395c" if row.get("complete", True) else "#8b8b8b"
+                    text = _svg_pct(value * 100)
+                    parts.append(f'<circle cx="{left + frac * plot:.1f}" cy="{cy}" r="5" fill="{color}"/>')
+            elif value is not None:
+                zero, scale = scales[key]
+                if kind == "level":
+                    color, text = _SVG_DARK, _svg_pos(value)
+                else:
+                    color = "#0a7d32" if value > 0 else "#c62828" if value < 0 else _SVG_MUTED
+                    text = _svg_sbp(value) if kind == "bp" else _svg_spct(value)
+                parts.append(
+                    f'<rect x="{zero + min(0, value) * scale:.1f}" y="{cy - 7}" '
+                    f'width="{abs(value) * scale:.1f}" height="14" fill="{color}" opacity="0.86"/>'
+                )
             parts.append(
-                f'<text x="{plot_left - 8:.1f}" y="{cy + 4:.1f}" text-anchor="end" font-size="11" '
-                f'fill="{_SVG_DARK}">{esc("—" if latest_txt in (None, "") else latest_txt)}</text>'
+                f'<text x="{left + cell - 16}" y="{cy + 4}" text-anchor="end" font-size="11" '
+                f'fill="{color}">{esc(text)}</text>'
             )
-        if val is None:
-            parts.append(
-                f'<text x="{left_val_right - 4:.1f}" y="{cy + 4:.1f}" text-anchor="end" font-size="11" '
-                f'fill="{_SVG_MUTED}">—</text>'
-            )
-        else:
-            sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
-            bar_w = abs(val) * scale
-            bx = zero_x if val >= 0 else zero_x - bar_w
-            parts.append(
-                f'<rect x="{bx:.1f}" y="{cy - 7:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
-            )
-            parts.append(
-                f'<text x="{left_val_right - 4:.1f}" y="{cy + 4:.1f}" text-anchor="end" font-size="11" '
-                f'fill="{sign_color}">{esc(_svg_spct(val))}</text>'
-            )
-        pos = row.get("position")
-        complete = bool(row.get("complete"))
-        parts.append(
-            f'<line x1="{right_x0:.1f}" y1="{cy:.1f}" x2="{right_x1:.1f}" y2="{cy:.1f}" '
-            f'stroke="{_SVG_GRID}" stroke-width="4"/>'
-        )
-        if pos is None:
-            parts.append(
-                f'<text x="{right_val_right - 4:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" font-size="10" '
-                f'fill="{_SVG_MUTED}">—</text>'
-            )
-            continue
-        clamped = max(0.0, min(1.0, pos))
-        x = right_x0 + clamped * right_plot_w
-        point_color = "#12395c" if complete else "#8b8b8b"
-        parts.append(f'<circle cx="{x:.1f}" cy="{cy:.1f}" r="5" fill="{point_color}"/>')
-        parts.append(
-            f'<text x="{right_val_right - 4:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" font-size="10" '
-            f'fill="{point_color}">{esc(_svg_pct(clamped * 100))}</text>'
-        )
     return _svg_finish(parts)
+
+
+def _comparison_block(data: dict[str, Any], section: str, ids: list[str]) -> str:
+    """Use the chapter's existing universe and metrics. Never fill unavailable data."""
+    fields = (data.get("comparison_charts") or {}).get(section)
+    if not fields:
+        return ""
+    rate = section == "5"
+    fx = section == "6"
+    change_unit = "bp" if rate else "pct"
+    columns = []
+    for key in fields:
+        label, kind = FIELD_LABELS[key], change_unit
+        if key == "position":
+            kind = "position"
+        elif key in ("latest", "high", "low"):
+            kind = "level"
+            if rate:
+                label += " (%)"
+        elif fx and key == "1D":
+            label = "币种相对美元强弱（1D）"
+        elif rate:
+            label += " (bp)"
+        columns.append((key, label, kind))
+
+    rows = []
+    strength = (data.get("fx_strength") or {}).get("strength_pct") or {}
+    for iid in ids:
+        name, symbol, color = _svg_resolve(data, iid)
+        periods = _metric_periods(data, iid)
+        hl = _high_low(data, iid)
+        if not hl.get("available") or not hl.get("history_complete"):
+            hl = {}
+        values = {
+            "latest": _value(data, iid)[0], "high": hl.get("high"), "low": hl.get("low"),
+            "position": hl.get("range_position"), "drawdown": hl.get("drawdown_from_high"),
+            "rebound": hl.get("rise_from_low"),
+        }
+        if fx and "1D" in fields:
+            ccy = _attr((data.get("instruments") or {}).get(iid), "currency", "")
+            values["1D"] = strength.get(ccy)
+            if fields == ["1D"]:
+                name, symbol, color = _SVG_FX_NAMES.get(ccy, ccy), ccy, _fx_currency_color(ccy)
+        row = {"name": name, "symbol": symbol, "color": color}
+        for key in fields:
+            value = values[key] if key in values else _period_value(
+                periods, "1D" if key == "quote_1d" else key, change_unit
+            )
+            row[key] = None if isinstance(value, bool) else _svg_float(value)
+        if any(row[key] is not None for key in fields):
+            rows.append(row)
+
+    primary = fields[0]
+    rows.sort(key=lambda r: (r[primary] is None, r[primary]))
+    title = f"指标排序对比图 · {columns[0][1]} 升序"
+    chart = _svg_comparison_chart(rows, columns, aria=title)
+    return (
+        f"<div class='chart comparison' data-section='{section}' data-fields='{' '.join(fields)}'>"
+        f"<div class='chart-title'>{esc(title)}</div>{chart}</div>"
+    )
 
 
 def svg_equity_comparison(
@@ -1190,8 +1225,7 @@ def svg_equity_comparison(
         )
     return _svg_comparison_chart(
         rows,
-        left_title="股指1D涨跌排序",
-        right_title="近一年区间位置",
+        [("value", "股指1D涨跌排序", "pct"), ("position", "近一年区间位置", "position")],
         aria="股指日涨跌与一年区间对照",
         width=width,
     )
@@ -1344,8 +1378,9 @@ def svg_trends(trends: dict[str, Any], *, width: int = 920) -> str:
     if not panels:
         return "<div class='note'>暂无足够近期走势数据。</div>"
 
-    # Keep each panel readable on a phone and avoid horizontal scrolling.
-    panel_w = max(456, width // 2)
+    # Three panels per desktop row; keep each panel readable on tablet/phone
+    # and avoid horizontal scrolling.
+    panel_w = max(360, width // 3)
     row_h = 272
     px = py = 0
     content_pad = 12
@@ -1429,7 +1464,12 @@ def svg_trends(trends: dict[str, Any], *, width: int = 920) -> str:
         else:
             midpoint = dates[len(dates) // 2]
             fraction = (midpoint - min_day).days / day_span
-            x_tick_days = [min_day, midpoint, max_day] if 0.3 < fraction < 0.7 else [min_day, max_day]
+            date_label_w = _svg_text_px("0000-00-00", 10.5)
+            x_tick_days = (
+                [min_day, midpoint, max_day]
+                if 0.3 < fraction < 0.7 and plot_w >= date_label_w * 3 + 16
+                else [min_day, max_day]
+            )
 
         def x_of(day: Any) -> float:
             if day_span <= 0:
@@ -1552,39 +1592,11 @@ def svg_fx_strength(strength: dict[str, Any], *, width: int = 920) -> str:
             rows.append((str(item[0]), value))
     if len(rows) < 2:
         return "<div class='note'>暂无足够货币对1D数据生成币种强弱图。</div>"
-    meta = [(_SVG_FX_NAMES.get(ccy, ccy), ccy) for ccy, _ in rows]
-    label_w = _svg_label_w(meta, min_w=96)
-    value_w = 72
-    svg_w = max(int(width), label_w + 6 + 200 + value_w + 6)
-    row_h = 34
-    top = 24
-    height = top + len(rows) * row_h + 10
-    plot_left = label_w + 6
-    plot_right = svg_w - value_w - 6
-    plot_w = max(1.0, plot_right - plot_left)
-    zero_x = (plot_left + plot_right) / 2
-    max_abs = max(abs(v) for _, v in rows) or 1.0
-    scale = (plot_w / 2) / max_abs
-    parts = [_svg_open(svg_w, height, "币种相对美元1D强弱")]
-    parts.append(
-        f'<text x="{label_w}" y="14" font-size="10" fill="{_SVG_MUTED}">强弱（1D，相对美元，%）</text>'
+    return _svg_comparison_chart(
+        [{"name": _SVG_FX_NAMES.get(c, c), "symbol": c, "color": _fx_currency_color(c), "value": v}
+         for c, v in rows],
+        [("value", "强弱（1D，相对美元，%）", "pct")], aria="币种相对美元1D强弱", width=width,
     )
-    parts.append(
-        f'<line x1="{zero_x:.1f}" y1="20" x2="{zero_x:.1f}" y2="{height - 6}" stroke="{_SVG_ZERO}" stroke-width="1"/>'
-    )
-    for i, ((ccy, val), (name, symbol)) in enumerate(zip(rows, meta)):
-        y = top + i * row_h
-        sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
-        bar_w = abs(val) * scale
-        x = zero_x if val >= 0 else zero_x - bar_w
-        parts.append(_svg_label_text(label_w - 6, y + 13, y + 26, name, symbol, _fx_currency_color(ccy)))
-        parts.append(
-            f'<rect x="{x:.1f}" y="{y + 9:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
-        )
-        parts.append(
-            f'<text x="{svg_w - 8:.1f}" y="{y + 21:.1f}" text-anchor="end" font-size="11" fill="{sign_color}">{esc(_svg_spct(val))}</text>'
-        )
-    return _svg_finish(parts)
 
 
 def svg_rate_changes(data: dict[str, Any], *, width: int = 920) -> str:
@@ -1601,39 +1613,13 @@ def svg_rate_changes(data: dict[str, Any], *, width: int = 920) -> str:
     if len(rows) < 2:
         return "<div class='note'>暂无足够主要国债1D bp变动数据。</div>"
     rows.sort(key=lambda x: x[2])
-    meta = []
-    for iid, name, _ in rows:
-        rname, symbol, color = _svg_resolve(data, iid, name=name)
-        meta.append((rname, symbol, color))
-    label_w = _svg_label_w([(m[0], m[1]) for m in meta])
-    value_w = 76
-    svg_w = max(int(width), label_w + 6 + 200 + value_w + 6)
-    row_h = 34
-    top = 8
-    height = top + len(rows) * row_h + 10
-    plot_left = label_w + 6
-    plot_right = svg_w - value_w - 6
-    plot_w = max(1.0, plot_right - plot_left)
-    zero_x = (plot_left + plot_right) / 2
-    max_abs = max(abs(v) for _, _, v in rows) or 1.0
-    scale = (plot_w / 2) / max_abs
-    parts = [_svg_open(svg_w, height, "主要国债1D bp变动")]
-    parts.append(
-        f'<line x1="{zero_x:.1f}" y1="4" x2="{zero_x:.1f}" y2="{height - 6}" stroke="{_SVG_ZERO}" stroke-width="1"/>'
+    points = []
+    for iid, name, value in rows:
+        label, symbol, color = _svg_resolve(data, iid, name=name)
+        points.append({"name": label, "symbol": symbol, "color": color, "value": value})
+    return _svg_comparison_chart(
+        points, [("value", "1D (bp)", "bp")], aria="主要国债1D bp变动", width=width,
     )
-    for i, ((_iid, _name, val), (name, symbol, color)) in enumerate(zip(rows, meta)):
-        y = top + i * row_h
-        sign_color = "#0a7d32" if val > 0 else "#c62828" if val < 0 else _SVG_MUTED
-        bar_w = abs(val) * scale
-        x = zero_x if val >= 0 else zero_x - bar_w
-        parts.append(_svg_label_text(label_w - 6, y + 13, y + 26, name, symbol, color))
-        parts.append(
-            f'<rect x="{x:.1f}" y="{y + 9:.1f}" width="{bar_w:.1f}" height="14" fill="{sign_color}" opacity="0.86"/>'
-        )
-        parts.append(
-            f'<text x="{svg_w - 8:.1f}" y="{y + 21:.1f}" text-anchor="end" font-size="11" fill="{sign_color}">{esc(_svg_sbp(val))}</text>'
-        )
-    return _svg_finish(parts)
 
 
 def svg_oil_structure(futures: dict[str, Any], *, width: int = 920) -> str:
@@ -1755,7 +1741,7 @@ def svg_volatility(data: dict[str, Any], *, width: int = 920) -> str:
                 "symbol": symbol,
                 "color": color,
                 "value": change_pct,
-                "latest_text": _svg_pos(latest),
+                "latest": latest,
                 "position": position,
                 "complete": complete and position is not None,
             }
@@ -1770,8 +1756,8 @@ def svg_volatility(data: dict[str, Any], *, width: int = 920) -> str:
     )
     return _svg_comparison_chart(
         rows,
-        left_title="波动率1D涨跌排序",
-        right_title="近一年区间位置",
+        [("latest", "最新", "level"), ("value", "波动率1D涨跌排序", "pct"),
+         ("position", "近一年区间位置", "position")],
         aria="波动率指标最新水平与1D变化",
         width=width,
     )
@@ -1842,7 +1828,7 @@ def _chapter_equities(data: dict[str, Any]) -> str:
 <section id="equities">
 <h2>2. 全球权益市场</h2>
 {_instrument_table(data, ids)}
-<div class='chart'>{svg_equity_comparison(charts.get('ranking') or [], charts.get('positions') or [])}</div>
+{_comparison_block(data, '2', ids)}
 <div class='chart'><div class='chart-title'>近期走势</div>{svg_trends(charts.get('trends') or {})}</div>
 </section>"""
 
@@ -1989,6 +1975,18 @@ def _chapter_rates(data: dict[str, Any]) -> str:
         if i.group in ("rates_cn_money", "rates_cn_irs", "rates_cn_policy", "rates_cn_ncd", "rates_us_money", "rates_us_policy", "rates_ois", "rates_meeting", "rates_eu_policy", "rates_jp_policy", "rates_uk_policy", "rates_term_premium")
     ]
     spread_insts = data.get("instruments") or {}
+    jgb_note = ""
+    delivery = _parse_dt(data.get("report_date"))
+    if delivery and JGB_INSTRUMENT_IDS.intersection(yield_ids):
+        collected = _parse_dt((data.get("snapshot") or {}).get("actual_collection_time_utc"))
+        freeze = jgb_report_cutoff(delivery.date(), collected)
+        latest_session = previous_trading_day("JP", delivery.date())
+        release = jgb_release_utc(latest_session)
+        if release > freeze:
+            jgb_note = (
+                f"<p class='note'>日本国债最新应公布的基准日为 {jgb_available_session(freeze)}，"
+                f"下一次预计于北京时间 {_fmt_beijing(release)} 公布。</p>"
+            )
 
     def _term_spread_label(sp: dict[str, Any]) -> str:
         label = sp.get("label")
@@ -2073,11 +2071,12 @@ def _chapter_rates(data: dict[str, Any]) -> str:
 <h2>5. 利率</h2>
 <h3>主要国债收益率（水平 %，变动 bp）</h3>
 {_instrument_table(data, yield_ids, bp_periods=True)}
+{jgb_note}
 <h3>滞后参考（英国央行 / 日本国债 / 美国ACM；仅数据日与参考值）</h3>
 {lag_html}
 <h3>期限利差</h3>
 <div class='table-scroll'><table class='allow-wrap'><thead><tr><th>利差</th><th class='num'>当前</th><th class='num'>1D变动</th><th>日期</th></tr></thead><tbody>{''.join(spread_rows)}</tbody></table></div>
-<div class='chart'><div class='chart-title'>主要国债1D bp变动</div>{svg_rate_changes(data)}</div>
+{_comparison_block(data, '5', yield_ids)}
 <div class='chart'><div class='chart-title'>收益率曲线对照（最新可见值）</div>{svg_yield_curves(data)}</div>
 <details><summary>展开：货币市场、IRS、政策利率、NCD与OIS/会议定价</summary>
 <div class="fold-body">{_compact_table(data, money_ids, bp_periods=True)}</div></details>
@@ -2086,12 +2085,11 @@ def _chapter_rates(data: dict[str, Any]) -> str:
 
 def _chapter_fx(data: dict[str, Any]) -> str:
     fx_ids = [i.id for i in data["instrument_list"] if i.asset_class == AssetClass.FX]
-    strength = data.get("fx_strength") or {}
     return f"""
 <section id="fx">
 <h2>6. 外汇</h2>
 {_instrument_table(data, fx_ids)}
-<div class='chart'><div class='chart-title'>币种相对美元强弱（1D）</div>{svg_fx_strength(strength)}</div>
+{_comparison_block(data, '6', fx_ids)}
 </section>"""
 
 
@@ -2148,6 +2146,7 @@ def _chapter_commodities(data: dict[str, Any]) -> str:
 <section id="commodities">
 <h2>7. 商品及BTC</h2>
 {_instrument_table(data, ids)}
+{_comparison_block(data, '7', ids)}
 <div class='chart'><div class='chart-title'>原油结构（WTI / 布伦特 M1-M3 实际合约价格）</div>{svg_oil_structure(futures)}</div>
 <h3>期货实际合约、价差与连续序列</h3>
 <div class='table-scroll'><table><thead><tr><th>品种</th><th>交易日</th><th class='num'>M1</th><th class='num'>M2</th><th class='num'>M3</th><th class='num'>M1-M2</th><th class='num'>M2-M3</th><th class='num'>现货-M1</th><th>说明</th></tr></thead><tbody>{''.join(frows) or "<tr><td colspan='9'>暂无实际合约链数据</td></tr>"}</tbody></table></div>
@@ -2208,7 +2207,7 @@ def _chapter_vol(data: dict[str, Any]) -> str:
 <section id="volatility">
 <h2>3. 波动率</h2>
 {_instrument_table(data, ids)}
-<div class='chart'><div class='chart-title'>波动率指标最新水平与1D变化</div>{svg_volatility(data)}</div>
+{_comparison_block(data, '3', ids)}
 </section>"""
 
 

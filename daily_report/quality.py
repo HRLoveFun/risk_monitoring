@@ -2,7 +2,7 @@
 
 Rules (approved design):
 * P0 instruments are expected to have a fresh observation for their latest
-  completed local trading session and a comparable adjacent previous value.
+  due local trading session and a comparable adjacent previous value.
 * Missing instruments stay in the denominator; genuine holidays (confirmed by
   the real market calendar, not merely a HOLIDAY status) are excluded.
 * coverage >= 90% AND core complete/normal -> normal.
@@ -18,9 +18,13 @@ from datetime import date, timedelta
 from typing import Any, Iterable
 
 from daily_report.calendar import (
+    JGB_INSTRUMENT_IDS,
     is_holiday,
+    jgb_available_session,
     last_trading_day,
     previous_trading_day,
+    jgb_report_cutoff,
+    to_beijing,
 )
 from daily_report.instruments import core_instruments, p0_instruments
 from daily_report.models import (
@@ -88,9 +92,12 @@ def _exchange_calendar(instrument: Instrument) -> str | None:
     return cal
 
 
-def expected_session_date(instrument: Instrument, report_date: date) -> date:
+def expected_session_date(
+    instrument: Instrument, report_date: date, observation: Observation | None = None
+) -> date:
     """Latest completed daily session before the Beijing report date.
 
+    * JGBs use the latest MoF benchmark due by collection or freeze, whichever is earlier.
     * BTC/crypto closes on UTC natural days, including weekends, so the latest
       completed session is ``report_date - 1``.
     * FX and spot follow the FX closing calendar and roll back over
@@ -98,6 +105,12 @@ def expected_session_date(instrument: Instrument, report_date: date) -> date:
     * Other instruments use their real exchange calendar and roll back over
       local weekends/holidays before ``report_date``.
     """
+    if instrument.id in JGB_INSTRUMENT_IDS:
+        collected = observation.fetched_at_utc if observation else None
+        # A cached prior report's timestamp cannot make an old quote fresh.
+        if collected and to_beijing(collected).date() < report_date:
+            collected = None
+        return jgb_available_session(jgb_report_cutoff(report_date, collected))
     anchor = report_date - timedelta(days=1)
     if _is_crypto_instrument(instrument):
         return anchor
@@ -202,7 +215,7 @@ def evaluate_quality(
     for inst in p0:
         is_core = inst.id in core_ids
         obs = observations.get(inst.id)
-        exp = expected_session_date(inst, report_date)
+        exp = expected_session_date(inst, report_date, obs)
 
         # Holiday exclusion must be confirmed by the real calendar.  A missing
         # observation on a normal weekday remains in the denominator, and a

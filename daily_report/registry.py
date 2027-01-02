@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from daily_report.calendar import (
+    JGB_INSTRUMENT_IDS,
     is_trading_day,
+    jgb_available_session,
+    jgb_report_cutoff,
     last_trading_day,
     market_close_utc,
     previous_trading_day,
@@ -127,6 +130,8 @@ def _is_crypto(inst: Any) -> bool:
 
 def _expected_history_session(inst: Any, report_date: date, now_utc: datetime) -> date:
     """Latest completed local session strictly before the Beijing report date."""
+    if inst.id in JGB_INSTRUMENT_IDS:
+        return jgb_available_session(jgb_report_cutoff(report_date, now_utc))
     if _is_crypto(inst):
         # A UTC candle becomes available at midnight, including on weekends.
         return min(report_date, now_utc.astimezone(UTC).date()) - timedelta(days=1)
@@ -992,7 +997,7 @@ def collect_bundle(
                     _fetch_one,
                     (inst.id,),
                     {
-                        "now_utc": min(now_utc, freeze_cutoff) if inst.id.startswith("jp_y_") else now_utc,
+                        "now_utc": min(now_utc, freeze_cutoff) if inst.id in JGB_INSTRUMENT_IDS else now_utc,
                         "http": http,
                         "use_yfinance": use_yfinance,
                         "as_of": inst_as_of,
